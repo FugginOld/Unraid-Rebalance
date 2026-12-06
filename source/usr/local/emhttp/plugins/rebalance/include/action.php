@@ -13,7 +13,7 @@ function reply($ok, $msg, $code = 200) { http_response_code($code); echo json_en
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') reply(false, 'POST required', 405);
 $action = $_POST['action'] ?? '';
 
-if ($action === 'move-plan' || $action === 'move-run') {   /* Data Move: validate the ticked items, write selection.tsv, then start below */
+if ($action === 'move-plan' || $action === 'move-run') {   /* Data Move: validate the ticked items, write this request's own selection.ID.tsv, then start below */
   $items = json_decode((string)($_POST['items'] ?? ''), true);
   $dests = json_decode((string)($_POST['dests'] ?? ''), true);
   if (!is_array($items) || !$items) reply(false, 'Tick at least one item to move', 400);
@@ -41,13 +41,16 @@ if ($action === 'move-plan' || $action === 'move-run') {   /* Data Move: validat
     $lines[] = "dest\t$d";
   }
   if (!is_dir($run)) @mkdir($run, 0755, true);
-  if (@file_put_contents("$run/selection.tsv.tmp", implode("\n", $lines) . "\n") === false || !@rename("$run/selection.tsv.tmp", "$run/selection.tsv"))
+  $id = bin2hex(random_bytes(8));   /* one file per request: a request rebalance-ctl refuses can never replace the selection of a run that is starting */
+  if (@file_put_contents("$run/selection.$id.tmp", implode("\n", $lines) . "\n") === false || !@rename("$run/selection.$id.tmp", "$run/selection.$id.tsv")) {
+    @unlink("$run/selection.$id.tmp");
     reply(false, 'Could not write the selection', 500);
+  }
 }
 
 if (in_array($action, ['plan', 'run', 'move-plan', 'move-run', 'pause', 'resume', 'stop', 'abort', 'dismiss'], true)) {
   $out = [];
-  exec(escapeshellarg($ctl) . ' ' . escapeshellarg($action) . ' 2>&1', $out, $rc);
+  exec(escapeshellarg($ctl) . ' ' . escapeshellarg($action) . (isset($id) ? ' ' . escapeshellarg($id) : '') . ' 2>&1', $out, $rc);
   reply($rc === 0, implode("\n", $out));
 }
 

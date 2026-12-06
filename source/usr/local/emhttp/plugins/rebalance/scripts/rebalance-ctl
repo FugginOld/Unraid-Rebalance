@@ -1,9 +1,9 @@
 #!/bin/bash
-# rebalance-ctl plan|run|move-plan|move-run|pause|resume|stop|abort|dismiss|status
+# rebalance-ctl plan|run|move-plan ID|move-run ID|pause|resume|stop|abort|dismiss|status
 #   plan       start a dry run (plan only)
 #   run        plan, then move data
-#   move-plan  Data Move dry run of /var/local/rebalance/selection.tsv (written by action.php)
-#   move-run   Data Move: plan the selection, then move it
+#   move-plan  Data Move dry run of /var/local/rebalance/selection.ID.tsv (written by action.php; ID = 16 hex digits, one per request)
+#   move-run   Data Move: plan the selection, then move it. Refused while a run is active; the refused request's selection file is deleted
 #   pause   finish the current move, then wait
 #   resume  continue after a pause
 #   stop    finish the current move, then end the run
@@ -18,9 +18,10 @@ running() { [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; }
 
 case $1 in
   plan|run|move-plan|move-run)
-    running && { echo "A rebalance is already running"; exit 1; }
+    [[ $1 != move-* || $2 =~ ^[0-9a-f]{16}$ ]] || { echo "usage: ${0##*/} $1 ID (16 hex digits)"; exit 2; }
+    running && { [[ $1 == move-* ]] && rm -f "$RUN/selection.$2.tsv"; echo "A rebalance is already running"; exit 1; }
     rm -f "$RUN/control"
-    setsid nohup "$EMHTTP/scripts/rebalance.sh" "$1" >/dev/null 2>&1 </dev/null &
+    setsid nohup "$EMHTTP/scripts/rebalance.sh" "$1" "$2" >/dev/null 2>&1 </dev/null &
     sleep 1
     echo "Started: $1" ;;
   pause|resume|stop)
@@ -40,5 +41,5 @@ case $1 in
   status)
     running && echo "running (pid $pid)" || echo "idle" ;;
   *)
-    echo "usage: ${0##*/} plan|run|move-plan|move-run|pause|resume|stop|abort|dismiss|status"; exit 2 ;;
+    echo "usage: ${0##*/} plan|run|move-plan ID|move-run ID|pause|resume|stop|abort|dismiss|status"; exit 2 ;;
 esac

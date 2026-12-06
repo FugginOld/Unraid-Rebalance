@@ -24,7 +24,9 @@ fail() { printf '  FAIL  %s\n' "$1"; FAILS=$((FAILS + 1)); }
 check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 st() { sed -n "s/^$1=//p" "$T/run/status" 2>/dev/null; }
 started() { for _ in $(seq 40); do [[ -n $(st state) ]] && return; sleep 0.25; done; }   # status is written after the engine clears the control file
-sel() { printf '%s\n' "$@" > "$T/run/selection.tsv"; }   # Data Move: one selection.tsv line per argument
+SELID=0123456789abcdef
+sel() { printf '%s\n' "$@" > "$T/sel.last"; }   # Data Move: one selection line per argument
+engm() { cp -f "$T/sel.last" "$T/run/selection.$SELID.tsv" 2>/dev/null; bash "$ENGINE" "$1" "$SELID"; }   # the engine deletes its request file: each start gets a fresh copy of the last selection
 arch() { printf '%s' "$T/hist/$(st last_id)"; }   # the job history folder of the last finished real run
 meta() { sed -n "s/^$1=//p" "$(arch)/meta" 2>/dev/null; }
 
@@ -236,7 +238,7 @@ ln -s "$T/mnt/disk2/movies" "$T/mnt/disk1/escape"
 ln -s "$T/mnt/disk1/tv" "$T/mnt/disk1/movies/link"   # a link to another folder on the same disk
 while IFS='|' read -r line want; do
   sel "${line//\\t/$'\t'}" $'dest\tdisk3'
-  bash "$ENGINE" move-plan; rc=$?
+  engm move-plan; rc=$?
   check "selection refused ($want): ${line//\\t/ }" '[[ $rc == 1 && $(st state) == error && $(st msg) == "Bad selection"*"$want"* ]]'
 done <<'EOF'
 item\tdisk9\tmovies|is not an included array disk
@@ -248,16 +250,16 @@ item\tdisk1\tmovies/link/Show B|has a symlink above it
 bogus\tdisk1\tmovies|unknown line
 EOF
 sel $'item\tdisk1\tmovies' $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "selection refused: an item inside another item" '[[ $rc == 1 && $(st msg) == "Bad selection: disk1/movies/Movie One (2020) is inside disk1/movies" ]]'
 sel $'item\tdisk1\tmovies/Movie One (2020)' $'bogus\tdisk2\tmovies/Movie Three' $'dest\tdisk3'   # a real run: one good item, one bad line
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a refused selection moves nothing" '[[ $rc == 1 && -d "$T/mnt/disk1/movies/Movie One (2020)" && ! -e "$T/mnt/disk3/movies/Movie One (2020)" ]]'
 
 echo "== data move: a folder"
 make_fixture
 sel $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "move-run of a folder ends idle and successful, archived as a move-run" '[[ $rc == 0 && $(st state) == idle && $(st last_mode) == move-run && $(st last_result) == success && $(st last_id) == *-move-run && $(meta mode) == move-run ]]'
 check "the folder lands at the same path on the destination" '[[ -f "$T/mnt/disk3/movies/Movie One (2020)/data.bin" ]]'
 check "the folder is gone from the source" '[[ ! -e "$T/mnt/disk1/movies/Movie One (2020)" ]]'
@@ -266,14 +268,14 @@ check "the log names the run a data move" 'grep -q "Data Move - mode: move-run" 
 echo "== data move: a single file"
 make_fixture
 sel $'item\tdisk1\tmovies/Movie One (2020)/data.bin' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a single file moves to the same path" '[[ $rc == 0 && $(st last_result) == success && -f "$T/mnt/disk3/movies/Movie One (2020)/data.bin" && ! -e "$T/mnt/disk1/movies/Movie One (2020)/data.bin" ]]'
 
 echo "== data move: a whole share spreads over two destinations"
 make_fixture
 rm -rf "$T/mnt/disk2/tv"; echo 3000 > "$T/sizes/disk3"   # disk3 has more room for the first item only
 sel $'item\tdisk1\ttv' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 want=$(printf 'disk1\tdisk3\ttv/Show A (2001)\ndisk1\tdisk2\ttv/Show B')
 check "a whole share expands to its items, largest first to the most room" '[[ $rc == 0 && $(st state) == planned && $(cut -f3- "$T/run/plan.tsv") == "$want" ]]'
 check "a move dry run moves nothing" '[[ -d "$T/mnt/disk1/tv/Show A (2001)" && ! -e "$T/mnt/disk3/tv/Show A (2001)" ]]'
@@ -281,21 +283,21 @@ check "a move dry run moves nothing" '[[ -d "$T/mnt/disk1/tv/Show A (2001)" && !
 echo "== data move: never back to its own disk"
 make_fixture
 sel $'item\tdisk3\ttv/Show C' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "an item never goes back to its own disk" '[[ $rc == 0 && $(cut -f3,4 "$T/run/plan.tsv") == "$(printf "disk3\tdisk2")" ]]'
 
 echo "== data move: a disk ticked in full never receives"
 make_fixture
 echo 2500 > "$T/sizes/disk3"   # disk2 would have more room than disk3
 sel $'item\tdisk2\t' $'item\tdisk1\ttv/Show B' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "a disk ticked in full never receives" '[[ $rc == 0 && $(st state) == planned && $(st plan_count) == 3 ]] && ! awk -F"\t" "\$4 == \"disk2\" { f=1 } END { exit !f }" "$T/run/plan.tsv"'
 
 echo "== data move: an item that does not fit fails the plan"
 make_fixture
 echo 1000 > "$T/sizes/disk2"   # room for Movie One (404) but not Show A (604)
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk2'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "an item that does not fit fails the plan with an error" '[[ $rc == 1 && $(st last_result) == error && $(meta msg) == "1 item(s) cannot be moved"* ]]'
 check "the log lists the item that does not fit" 'grep -q "PLAN-NOFIT.*tv/Show A (2001)" "$T/rb.log"'
 check "nothing moves when any item does not fit" '[[ -d "$T/mnt/disk1/movies/Movie One (2020)" && ! -e "$T/mnt/disk2/movies/Movie One (2020)" ]]'
@@ -305,14 +307,14 @@ echo "== data move: merge into a folder already on the destination"
 make_fixture
 mv "$T/mnt/disk2/tv/Show A (2001)/data.bin" "$T/mnt/disk2/tv/Show A (2001)/e02.bin"
 sel $'item\tdisk1\ttv/Show A (2001)' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a destination already holding the item folder is preferred over a roomier one" '[[ $(cut -f6 "$(arch)/history.tsv") == disk2 ]]'
 check "the item merges into the existing folder" '[[ $rc == 0 && $(st last_result) == success && -f "$T/mnt/disk2/tv/Show A (2001)/data.bin" && -f "$T/mnt/disk2/tv/Show A (2001)/e02.bin" && ! -e "$T/mnt/disk1/tv/Show A (2001)" ]]'
 
 echo "== data move: a same-named file on the destination"
 make_fixture
 sel $'item\tdisk1\ttv/Show A (2001)' $'dest\tdisk2'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a same-named file on the destination fails the plan" '[[ $rc == 1 && $(st last_result) == error ]] && grep -q "PLAN-CONFLICT.*already exists at the same path on disk2" "$T/rb.log"'
 check "a conflict moves nothing and keeps both copies" '[[ $(stat -c %s "$T/mnt/disk1/tv/Show A (2001)/data.bin") == 614400 && $(stat -c %s "$T/mnt/disk2/tv/Show A (2001)/data.bin") == 40960 ]]'
 
@@ -320,13 +322,13 @@ echo "== data move: a file on the destination where the source has a folder"
 make_fixture
 touch "$T/mnt/disk3/movies/Movie One (2020)"   # a file where the source has a folder
 sel $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "a file where the source has a folder is a conflict" '[[ $rc == 1 && $(st state) == error ]] && grep -q "PLAN-CONFLICT" "$T/rb.log"'
 
 echo "== data move: two ticked folders bring the same file to one disk"
 make_fixture
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk2\ttv/Show A (2001)' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "two ticked folders that would bring the same file to one disk fail the plan" '[[ $rc == 1 && $(st state) == error ]] && grep -q "PLAN-CONFLICT.*also sends a file with the same path" "$T/rb.log"'
 
 echo "== data move: gather a folder split across two disks"
@@ -334,7 +336,7 @@ make_fixture
 mv "$T/mnt/disk2/tv/Show A (2001)/data.bin" "$T/mnt/disk2/tv/Show A (2001)/e02.bin"
 touch -h -d '2 hours ago' "$T/mnt/disk2/tv/Show A (2001)"   # the rename touched the folder; age it like the fixture
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk2\ttv/Show A (2001)' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a folder split across two disks gathers on one" '[[ $rc == 0 && $(st last_result) == success && $(meta done_count) == 2 && -f "$T/mnt/disk3/tv/Show A (2001)/data.bin" && -f "$T/mnt/disk3/tv/Show A (2001)/e02.bin" && ! -e "$T/mnt/disk1/tv/Show A (2001)" && ! -e "$T/mnt/disk2/tv/Show A (2001)" ]]'
 
 echo "== data move: a conflict that appears after planning"
@@ -348,7 +350,7 @@ exec "$REAL_RSYNC" "\$@"
 EOF
 chmod +x "$T/late/rsync"
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk3'
-PATH=$T/late:$PATH bash "$ENGINE" move-run; rc=$?
+PATH=$T/late:$PATH engm move-run; rc=$?
 check "a conflict that appears after planning is skipped live and the run ends as an error" '[[ $rc == 0 && $(st last_result) == error && $(meta done_count) == 1 && $(meta skipped) == 1 && $(st last_msg) == "Finished, but some items were not moved - check the job history: 1 of 2 moved"* ]] && grep -q "SKIP.*Movie One (2020).*a file already exists" "$T/rb.log"'
 check "a live-skipped item keeps both copies" '[[ $(cat "$T/mnt/disk3/movies/Movie One (2020)/data.bin") == late && -s "$T/mnt/disk1/movies/Movie One (2020)/data.bin" ]]'
 
@@ -357,14 +359,14 @@ make_fixture
 mv "$T/mnt/disk2/tv/Show A (2001)/data.bin" "$T/mnt/disk2/tv/Show A (2001)/e02.bin"
 touch -h -d '2 hours ago' "$T/mnt/disk2/tv/Show A (2001)"
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk2\ttv/Show A (2001)' $'dest\tdisk1' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "the same path ticked on two destination disks gathers on a third, never swaps" '[[ $rc == 0 && $(st state) == planned && $(cut -f3,4 "$T/run/plan.tsv") == "$(printf "disk1\tdisk3\ndisk2\tdisk3")" ]]'
 echo 9000 > "$T/sizes/disk1"   # disk1 now has the most room: only the swap rule keeps the file off it
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk2\ttv/Show A (2001)/e02.bin' $'dest\tdisk1' $'dest\tdisk2' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "a ticked folder and a ticked file inside it on another disk never swap" '[[ $rc == 0 && $(st state) == planned && $(cut -f3,4 "$T/run/plan.tsv") == "$(printf "disk1\tdisk3\ndisk2\tdisk3")" ]]'
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk2\ttv/Show A (2001)' $'dest\tdisk1' $'dest\tdisk2'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "with only the two ticked disks as destinations the plan fails instead of swapping" '[[ $rc == 1 && $(st state) == error ]] && grep -q "PLAN-NOFIT.*disk1/tv/Show A (2001)" "$T/rb.log"'
 check "the error names the same-path rule, not only free space" '[[ $(st msg) == *"ticked item at the same path"* ]]'
 
@@ -374,7 +376,7 @@ echo 'ITEM_DEPTH="2"' >> "$T/rb.cfg"
 echo loose > "$T/mnt/disk1/tv/loose.nfo"; ln -s ../movies "$T/mnt/disk1/tv/movies link"
 find "$T/mnt/disk1/tv" -exec touch -h -d '2 hours ago' {} +
 sel $'item\tdisk1\ttv' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a file above Item depth in a ticked share moves" '[[ $rc == 0 && $(st last_result) == success && $(cat "$T/mnt/disk3/tv/loose.nfo" 2>/dev/null) == loose && ! -e $T/mnt/disk1/tv/loose.nfo ]]'
 check "a link above Item depth in a ticked share moves as a link" '[[ -L "$T/mnt/disk3/tv/movies link" && ! -L "$T/mnt/disk1/tv/movies link" ]]'
 
@@ -384,7 +386,7 @@ echo 'ITEM_DEPTH="2"' >> "$T/rb.cfg"
 ln -s nowhere "$T/mnt/disk1/tv/broken link"
 find "$T/mnt/disk1/tv" -exec touch -h -d '2 hours ago' {} +
 sel $'item\tdisk1\ttv' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a broken link moves as a link instead of being skipped as 'no longer exists'" '[[ $rc == 0 && $(st last_result) == success && $(meta skipped) == 0 && -L "$T/mnt/disk3/tv/broken link" && ! -L "$T/mnt/disk1/tv/broken link" ]]'
 
 echo "== data move: hidden entries, odd names and files outside shares are left behind, with a warning"
@@ -395,7 +397,7 @@ mkdir -p "$T/mnt/disk2/.Recycle.Bin" "$T/mnt/disk2/movies/Odd${TAB}Name"
 echo h > "$T/mnt/disk2/movies/.hidden"; echo r > "$T/mnt/disk2/.Recycle.Bin/r"; echo z > "$T/mnt/disk2/rootfile"; echo t > "$T/mnt/disk2/movies/Odd${TAB}Name/t"
 find "$T/mnt/disk2" -exec touch -h -d '2 hours ago' {} +
 sel $'item\tdisk2\t' $'dest\tdisk3'
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a whole disk still moves its shares' items" '[[ $rc == 0 && $(st state) == idle && -d "$T/mnt/disk3/movies/Movie Three" && ! -e "$T/mnt/disk2/movies/Movie Three" ]]'
 check "hidden entries, odd names and files outside shares stay, each logged" '[[ -f $T/mnt/disk2/movies/.hidden && -f $T/mnt/disk2/.Recycle.Bin/r && -f $T/mnt/disk2/rootfile && -f "$T/mnt/disk2/movies/Odd${TAB}Name/t" && $(grep -c "PLAN-LEFT" "$T/rb.log") == 4 ]]'
 check "a move that leaves things behind ends as an error that says so" '[[ $(st last_result) == error && $(st last_msg) == "Finished, but some items were not moved - check the job history: "*", 4 left behind - see log" ]] && grep -q -- "-i warning" "$T/notify.log"'
@@ -405,14 +407,14 @@ make_fixture
 for i in $(seq 55); do touch "$T/mnt/disk2/movies/.h$i"; done
 find "$T/mnt/disk2" -exec touch -h -d '2 hours ago' {} +
 sel $'item\tdisk2\tmovies' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "the log names 50 left-behind entries, then counts the rest" '[[ $rc == 0 && $(st state) == planned && $(grep -c "PLAN-LEFT  /" "$T/rb.log") == 50 && $(st msg) == *"55 left behind"* ]] && grep -q "PLAN-LEFT  \.\.\. and 5 more" "$T/rb.log"'
 
 echo "== data move: a run that left items out says so"
 make_fixture
 sed -i 's/NOTIFY="false"/NOTIFY="true"/' "$T/rb.cfg"
 sel $'item\tdisk1\t' $'dest\tdisk3' $'dest\tdisk4'   # disk1's hardlinked pair (Movie Two, downloads/seed.bin) is left out
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a move-run that left items out ends as an error that counts them" '[[ $rc == 0 && $(st last_result) == error && $(meta msg) == *", 2 left out - see log" ]] && grep -q -- "-i warning" "$T/notify.log" && ! grep -q -- "-i normal" "$T/notify.log"'
 
 echo "== data move: a file or a link where the destination needs a folder above the item"
@@ -421,10 +423,10 @@ mkdir -p "$T/mnt/disk1/movies/Coll/Sub"; echo x > "$T/mnt/disk1/movies/Coll/Sub/
 find "$T/mnt/disk1/movies/Coll" -exec touch -h -d '2 hours ago' {} +
 echo y > "$T/mnt/disk3/movies/Coll"   # a file where the move needs the folder movies/Coll
 sel $'item\tdisk1\tmovies/Coll/Sub' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "a file at a parent path on the destination fails the dry run" '[[ $rc == 1 && $(st state) == error ]] && grep -q "PLAN-CONFLICT.*movies/Coll/Sub" "$T/rb.log"'
 rm "$T/mnt/disk3/movies/Coll"; mkdir -p "$T/outside"; ln -s "$T/outside" "$T/mnt/disk3/movies/Coll"   # a link there: rsync would write through it
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a link at a parent path on the destination fails the plan, nothing is written through it" '[[ $rc == 1 && $(st last_result) == error && -z $(ls -A "$T/outside") && -f "$T/mnt/disk1/movies/Coll/Sub/f" ]]'
 
 echo "== data move: a file that appears at a parent path after planning is skipped live"
@@ -440,14 +442,14 @@ exec "$REAL_RSYNC" "\$@"
 EOF
 chmod +x "$T/lateparent/rsync"
 sel $'item\tdisk1\ttv/Show A (2001)' $'item\tdisk1\tmovies/Coll/Sub' $'dest\tdisk3'
-PATH=$T/lateparent:$PATH bash "$ENGINE" move-run; rc=$?
+PATH=$T/lateparent:$PATH engm move-run; rc=$?
 check "a file that appears at a parent path is a live skip, not a failed rsync" '[[ $rc == 0 && $(st last_result) == error && $(meta done_count) == 1 && $(meta skipped) == 1 && -f "$T/mnt/disk1/movies/Coll/Sub/f" ]] && grep -q "SKIP.*movies/Coll/Sub" "$T/rb.log"'
 
 echo "== data move: units that share a hardlinked file are each sized in full"
 make_fixture
 echo 'SKIP_HARDLINKED="false"' >> "$T/rb.cfg"   # both halves of disk1's hardlinked pair are planned
 sel $'item\tdisk1\tmovies/Movie Two' $'item\tdisk1\tdownloads/seed.bin' $'dest\tdisk3'
-bash "$ENGINE" move-plan; rc=$?
+engm move-plan; rc=$?
 check "units that share a hardlinked file are each sized in full" '[[ $rc == 0 && $(st state) == planned && $(cut -f2 "$T/run/plan.tsv") == "$(printf "304\n300")" ]]'
 
 echo "== job history: dry runs and runs with nothing to move are not archived"
@@ -455,7 +457,7 @@ make_fixture
 RB_HIST=$T/h-none bash "$ENGINE" plan; rc=$?
 check "a dry run is not archived" '[[ $rc == 0 && $(st state) == planned && ! -e $T/h-none ]]'
 sel $'item\tdisk1\tmovies/Nope' $'dest\tdisk3'
-RB_HIST=$T/h-none bash "$ENGINE" move-plan; rc=$?
+RB_HIST=$T/h-none engm move-plan; rc=$?
 check "a dry run that errors is not archived and keeps its error" '[[ $rc == 1 && $(st state) == error && $(st msg) == "Bad selection"* && ! -e $T/h-none ]]'
 rm -rf "$T"/mnt/disk*/*
 RB_HIST=$T/h-none bash "$ENGINE" run; rc=$?
@@ -464,7 +466,7 @@ check "a run with nothing to move is not archived and keeps its message" '[[ $rc
 echo "== job history: a run that fails before planning is archived"
 make_fixture
 sed -i 's/^mdState=.*/mdState="STOPPED"/' "$T/var.ini"
-bash "$ENGINE" move-run; rc=$?
+engm move-run; rc=$?
 check "a run on a stopped array is archived as an error" '[[ $rc == 1 && $(st state) == idle && $(st last_result) == error && $(st last_msg) == "Error - check the job history: Array is not started" && $(meta result) == error && -s $(arch)/rebalance.log && ! -e $(arch)/moves.sh ]]'
 
 echo "== job history: an rsync failure stops the run and is archived"
@@ -536,6 +538,38 @@ out=$(bash "$CTL" dismiss); rc=$?
 check "dismiss refuses while the engine lock is held and changes nothing" '[[ $rc == 1 && $out == "A rebalance is running" && $(st state) == planned && -s $T/run/plan.tsv ]]'
 wait "$lk"
 
+echo "== data move: every request has its own selection file (#10)"
+make_fixture
+A=aaaaaaaaaaaaaaaa; B=bbbbbbbbbbbbbbbb; C=cccccccccccccccc; D=dddddddddddddddd
+sel $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk3'
+cp "$T/sel.last" "$T/run/selection.$A.tsv"; cp "$T/sel.last" "$T/run/selection.$B.tsv"
+sleep 30 & live=$!; echo "$live" > "$T/run/pid"   # a run is active
+out=$(bash "$CTL" move-run "$B"); rc=$?
+kill "$live"; rm -f "$T/run/pid"
+check "rebalance-ctl refuses a request while a run is active and deletes only that request's selection" '[[ $rc == 1 && $out == "A rebalance is already running" && ! -e $T/run/selection.$B.tsv && -e $T/run/selection.$A.tsv ]]'
+for bad in '' '../x' ABCDEF0123456789 0123456789abcde 0123456789abcdef0; do
+  out=$(bash "$CTL" move-plan "$bad"); rc=$?
+  check "rebalance-ctl refuses the request id '$bad' without starting anything" '[[ $rc == 2 && $out == usage:* ]]'
+done
+rm -f "$T/run/selection.$A.tsv"
+( exec 9>"$T/run/lock"; flock 9; sleep 3 ) & lk=$!; sleep 0.5   # holds the engine's lock: another run is starting
+cp "$T/sel.last" "$T/run/selection.$B.tsv"
+bash "$ENGINE" move-plan "$B"; rc=$?
+check "an engine that loses the lock deletes its own request file and plans nothing" '[[ $rc == 1 && ! -e $T/run/selection.$B.tsv && ! -e $T/run/plan.tsv ]]'
+wait "$lk"
+for bad in '' '../x' ABCDEF0123456789 0123456789abcde; do
+  bash "$ENGINE" move-plan "$bad" 2>/dev/null; rc=$?
+  check "the engine refuses the request id '$bad'" '[[ $rc == 2 && ! -e $T/run/status ]]'
+done
+cp "$T/sel.last" "$T/run/selection.$C.tsv"   # another request's file, sitting there
+printf 'item\tdisk1\ttv\ndest\tdisk3\n' > "$T/run/selection.$D.tsv"; touch -d '3 hours ago' "$T/run/selection.$D.tsv"   # a request that never reached an engine
+cp "$T/sel.last" "$T/run/selection.$A.tsv"
+bash "$ENGINE" move-plan "$A"; rc=$?
+check "an engine plans its own selection, deletes its file and leaves a fresh request's file alone" '[[ $rc == 0 && $(cut -f5 "$T/run/plan.tsv") == "movies/Movie One (2020)" && ! -e $T/run/selection.$A.tsv && -e $T/run/selection.$C.tsv ]]'
+check "an engine clears a request file older than an hour" '[[ ! -e $T/run/selection.$D.tsv ]]'
+bash "$ENGINE" move-plan eeeeeeeeeeeeeeee; rc=$?
+check "a request whose file is missing is refused" '[[ $rc == 1 && $(st msg) == "Bad selection: "*"is missing" ]]'
+
 echo "== job history: script.php and log.php serve an archived run"
 make_fixture
 bash "$ENGINE" run; id=$(st last_id)
@@ -575,7 +609,11 @@ j=$(act action=move-plan 'items=[{"disk":"disk1","rel":"movies/link/Show B"}]' '
 check "action.php refuses an item with a symlink above it" '[[ $j == *"\"ok\":false"* && $j == *symlink* && ! -e $T/ctl.argv ]]'
 rm -f "$T/ctl.argv"
 j=$(act action=move-plan 'items=[{"disk":"disk1","rel":"movies/Movie One (2020)"},{"disk":"disk2","rel":""}]' 'dests=["disk3","disk4"]')
-check "action.php writes the selection and starts move-plan" '[[ $j == *"\"ok\":true"* && $(cat "$T/ctl.argv") == move-plan && $(cat "$T/run/selection.tsv") == "$(printf "item\tdisk1\tmovies/Movie One (2020)\nitem\tdisk2\t\ndest\tdisk3\ndest\tdisk4")" ]]'
+id1=$(cut -d" " -f2 "$T/ctl.argv")
+check "action.php writes its own selection file and hands move-plan its id" '[[ $j == *"\"ok\":true"* && $(cut -d" " -f1 "$T/ctl.argv") == move-plan && $(cut -d" " -f2 "$T/ctl.argv") == "$id1" && $(cat "$T/run/selection.$id1.tsv") == "$(printf "item\tdisk1\tmovies/Movie One (2020)\nitem\tdisk2\t\ndest\tdisk3\ndest\tdisk4")" ]]'
+rm -f "$T/ctl.argv"
+j=$(act action=move-run 'items=[{"disk":"disk1","rel":"tv"}]' 'dests=["disk3"]'); id2=$(cut -d" " -f2 "$T/ctl.argv")
+check "a second request gets its own id and leaves the first request's selection alone" '[[ $id1 =~ ^[0-9a-f]{16}$ && $id2 =~ ^[0-9a-f]{16}$ && $id1 != "$id2" && $(grep -c . "$T/run/selection.$id1.tsv") == 4 && $(cat "$T/run/selection.$id2.tsv") == "$(printf "item\tdisk1\ttv\ndest\tdisk3")" && $(cut -d" " -f1 "$T/ctl.argv") == move-run ]]'
 rm -f "$T/ctl.argv"
 j=$(act action=dismiss)
 check "action.php passes dismiss to rebalance-ctl" '[[ $j == *"\"ok\":true"* && $(cat "$T/ctl.argv") == dismiss ]]'

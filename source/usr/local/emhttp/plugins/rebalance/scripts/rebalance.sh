@@ -2,8 +2,10 @@
 # Array Rebalance engine
 #   rebalance.sh plan       -> build the move plan only (dry run)
 #   rebalance.sh run        -> build the plan, then execute it
-#   rebalance.sh move-plan  -> Data Move: plan the ticked items in $RUN/selection.tsv (dry run)
-#   rebalance.sh move-run   -> Data Move: plan the ticked items, then execute
+#   rebalance.sh move-plan ID  -> Data Move: plan the ticked items in $RUN/selection.ID.tsv (dry run)
+#   rebalance.sh move-run ID   -> Data Move: plan the ticked items, then execute
+#     ID: 16 hex digits naming one request's selection file. The engine reads only its own, so a second request
+#     can never replace the selection of a run that has already started; a request that loses the lock deletes its file.
 # Started/controlled by rebalance-ctl. State for the web UI lives in $RUN.
 #
 # Target fill % = total used / total capacity of the included array disks.
@@ -27,8 +29,9 @@ MDCMD=/usr/local/sbin/mdcmd
 BUSY_POLL_S=30   # parity/mover re-check while paused; RB_BUSY_POLL_S shortens it in tests only (RB_MNT is never set in production)
 [[ -n $RB_MNT && $RB_BUSY_POLL_S =~ ^[1-9][0-9]*$ ]] && BUSY_POLL_S=$RB_BUSY_POLL_S
 QUOTE_LC=$(locale -a 2>/dev/null | grep -m1 -ixE 'c\.utf-?8|en_us\.utf-?8')   # a UTF-8 locale this box has, so shown commands keep accented names readable; none = escaped
-MODE=$1
+MODE=$1; SEL_ID=$2
 MOVE=false; [[ $MODE == move-plan || $MODE == move-run ]] && MOVE=true   # Data Move: only the PLAN section differs
+SEL_FILE=$RUN/selection.$SEL_ID.tsv   # only used when $SEL_ID is a valid id (checked in MAIN)
 
 ############################## CONFIG ##############################
 TOLERANCE_PCT=1; ITEM_DEPTH=1; MIN_FREE_GB=50; MAX_MOVE_GB=0
@@ -310,10 +313,10 @@ parent_blocked() {   # disk rel -> 0 when a path above rel on disk is a file or 
 }
 SEL_ITEMS=(); SEL_DESTS=(); declare -A FULL_SRC TICKED
 bad_rel() { [[ $1 == /* || $1 == */ || $1 == *//* || /$1/ == */./* || /$1/ == */../* ]]; }   # true for an absolute path or an empty, . or .. part
-read_selection() {   # $RUN/selection.tsv -> SEL_ITEMS ("disk<TAB>rel"), SEL_DESTS, FULL_SRC. The engine does not trust the file: any bad line is fatal
+read_selection() {   # $SEL_FILE -> SEL_ITEMS ("disk<TAB>rel"), SEL_DESTS, FULL_SRC. The engine does not trust the file: any bad line is fatal
   local kind d rel extra p base a
   local -A seen
-  [[ -f $RUN/selection.tsv ]] || die "Bad selection: $RUN/selection.tsv is missing"
+  [[ -f $SEL_FILE ]] || die "Bad selection: $SEL_FILE is missing"
   while IFS=$'\t' read -r kind d rel extra || [[ -n $kind ]]; do
     [[ -z $extra ]] || die "Bad selection: a line has more than three fields"
     [[ $kind == item || $kind == dest ]] || die "Bad selection: unknown line '$kind'"
@@ -330,7 +333,7 @@ read_selection() {   # $RUN/selection.tsv -> SEL_ITEMS ("disk<TAB>rel"), SEL_DES
     [[ -n ${seen["$d/$rel"]} ]] && die "Bad selection: $d/$rel is listed twice"
     seen["$d/$rel"]=1; SEL_ITEMS+=("$d"$'\t'"$rel")
     [[ -z $rel ]] && FULL_SRC[$d]=1
-  done < "$RUN/selection.tsv"
+  done < "$SEL_FILE"
   for a in "${SEL_ITEMS[@]}"; do   # no item inside another: walk each item's parents
     d=${a%%$'\t'*}; rel=${a#*$'\t'}
     while [[ -n $rel ]]; do
@@ -503,11 +506,13 @@ finish_run() {   # a real run is over: archive it, clear the run files, leave th
 }
 
 ############################## MAIN ##############################
-case $MODE in plan|run|move-plan|move-run) ;; *) echo "usage: $0 plan|run|move-plan|move-run" >&2; exit 2 ;; esac
+case $MODE in plan|run|move-plan|move-run) ;; *) echo "usage: $0 plan|run|move-plan|move-run ID" >&2; exit 2 ;; esac
+$MOVE && [[ ! $SEL_ID =~ ^[0-9a-f]{16}$ ]] && { echo "usage: $0 $MODE ID (16 hex digits)" >&2; exit 2; }
 [[ $EUID -eq 0 || -n $RB_MNT ]] || { echo "must run as root" >&2; exit 1; }
 mkdir -p "$RUN"
 exec 9>"$RUN/lock"
-flock -n 9 || { echo "a rebalance is already running" >&2; exit 1; }
+flock -n 9 || { $MOVE && rm -f "$SEL_FILE"; echo "a rebalance is already running" >&2; exit 1; }
+find "$RUN" -maxdepth 1 -name 'selection.*.tsv' -mmin +60 -delete 2>/dev/null   # requests that never reached an engine
 
 [[ -f $LOG ]] && mv -f "$LOG" "$LOG.1"
 exec >>"$LOG" 2>&1
@@ -519,6 +524,7 @@ on_exit() {
   trap '' TERM INT HUP   # the run is ending: a late abort must not cut the archive short
   restore_wm
   rm -f "$RUN/progress" "$RUN"/cand.* "$RUN/pid"
+  $MOVE && rm -f "$SEL_FILE"
   [[ -z $FINAL ]] && { FINAL=error; st_set state error msg "Engine stopped unexpectedly - see log"; }
   [[ $MODE == run || $MODE == move-run ]] || return 0   # dry runs are never archived
   [[ $FINAL == done && ${plan_count:-0} == 0 ]] && return 0   # "Nothing to move": shown as today, not archived
