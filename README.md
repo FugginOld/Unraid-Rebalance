@@ -16,7 +16,7 @@ An Unraid plugin that rebalances array data so every data disk is filled to the 
 https://raw.githubusercontent.com/FugginOld/Unraid-Rebalance/main/rebalance.plg
 ```
 
-Then open **Settings → User Utilities → Array Rebalance**. Start with **Dry run**.
+Then open **Settings → User Utilities → Array Rebalance**. Start with **Dry run**. The **Data Move** tab moves ticked disks, folders or files to the disks you tick, keeping their paths.
 
 ## How it works
 
@@ -25,6 +25,8 @@ Then open **Settings → User Utilities → Array Rebalance**. Start with **Dry 
 3. **Execute.** Each item moves disk-to-disk with `rsync -aHAX --remove-source-files`, keeping its path, so user shares look identical. Every check is repeated right before each move.
 
 **Dry run** only builds the plan. **Start rebalance** rebuilds the plan from current usage, then executes it.
+
+**Data Move** (second tab) sends the ticked disks, folders or files to the ticked disks, keeping their paths. A ticked disk, share or folder above `ITEM_DEPTH` splits into its items, plus any file or link that sits above that depth. Items go largest first onto a ticked disk that already holds their folder, else the one with the most room; never back to their own disk, onto a disk ticked in full, or onto a disk that holds a ticked item at the same path. A same-named file on the destination, or a file or link where a folder is needed, fails the dry run and nothing moves. Never moved when a ticked disk, share or folder is split into its items: hidden entries (such as `.Recycle.Bin`), names containing a tab or line break, files at the disk root and shares excluded in settings — the log lists them as `PLAN-LEFT`; the dry run's summary counts them and a finished run ends as a warning. The moved folder and any empty subfolders are removed from the source disk; an emptied parent folder (such as an empty share folder) stays, so delete it by hand if you want. A name that is not valid UTF-8 shows with `�` in the Source tree, greyed out with a note, and cannot be opened or ticked on its own; it still moves when you tick its parent folder.
 
 ## Safety
 
@@ -50,15 +52,21 @@ rebalance.plg                         plugin manifest (version + md5 patched by 
 icon.png                              icon used by the Community Applications listing
 build.sh                              builds releases/rebalance-<ver>-x86_64-1.txz (local test builds)
 tests/engine_test.sh                  integration tests against a fake array (run by CI)
+tests/syntax.sh                       bash / PHP / plg / JavaScript syntax checks (run by CI)
 .github/workflows/test.yml            syntax checks + integration tests on push / PR
 .github/workflows/release.yml         tag -> test -> build -> patch plg -> GitHub release
 source/usr/local/emhttp/plugins/rebalance/
-  Rebalance.page                      dashboard + settings (Settings -> User Utilities)
+  Rebalance.page                      tabbed parent page (Settings -> User Utilities -> Array Rebalance)
+  RebalanceMain.page                  tab 1: rebalance dashboard + settings
+  DataMove.page                       tab 2: Data Move (ticked items -> ticked disks, same paths)
   default.cfg                         defaults; user settings in /boot/config/plugins/rebalance/rebalance.cfg
-  scripts/rebalance.sh                engine: plan / run
+  scripts/rebalance.sh                engine: plan / run / move-plan / move-run
   scripts/rebalance-ctl               start / pause / resume / stop / abort
+  include/common.css, common.js       styles and dashboard code shared by both tabs
+  include/common.php                  helpers shared by the endpoints
   include/status.php                  JSON for the dashboard (GET)
-  include/action.php                  controls + settings save (POST, CSRF-checked by the webGui)
+  include/browse.php                  one folder of an array disk, for the Data Move tree (GET)
+  include/action.php                  controls, Data Move selection, settings save (POST, CSRF-checked by the webGui)
   include/log.php                     log download
 ```
 

@@ -1,7 +1,11 @@
 #!/bin/bash
 # Array Rebalance engine
-#   rebalance.sh plan  -> build the move plan only (dry run)
-#   rebalance.sh run   -> build the plan, then execute it
+#   rebalance.sh plan       -> build the move plan only (dry run)
+#   rebalance.sh run        -> build the plan, then execute it
+#   rebalance.sh move-plan ID  -> Data Move: plan the ticked items in $RUN/selection.ID.tsv (dry run)
+#   rebalance.sh move-run ID   -> Data Move: plan the ticked items, then execute
+#     ID: 16 hex digits naming one request's selection file. The engine reads only its own, so a second request
+#     can never replace the selection of a run that has already started; a request that loses the lock deletes its file.
 # Started/controlled by rebalance-ctl. State for the web UI lives in $RUN.
 #
 # Target fill % = total used / total capacity of the included array disks.
@@ -16,6 +20,7 @@ CFG=${RB_CFG:-/boot/config/plugins/$PLUGIN/$PLUGIN.cfg}
 DEFAULT_CFG=$EMHTTP/default.cfg
 RUN=${RB_RUN:-/var/local/$PLUGIN}
 LOG=${RB_LOG:-/var/log/$PLUGIN.log}
+HIST=${RB_HIST:-/boot/config/plugins/$PLUGIN/history}   # job history: one folder per finished real run, on the flash drive
 MNT=${RB_MNT:-/mnt}
 VAR_INI=${RB_VAR_INI:-/var/local/emhttp/var.ini}
 SHARE_CFG_DIR=${RB_SHARE_CFG:-/boot/config}
@@ -24,7 +29,9 @@ MDCMD=/usr/local/sbin/mdcmd
 BUSY_POLL_S=30   # parity/mover re-check while paused; RB_BUSY_POLL_S shortens it in tests only (RB_MNT is never set in production)
 [[ -n $RB_MNT && $RB_BUSY_POLL_S =~ ^[1-9][0-9]*$ ]] && BUSY_POLL_S=$RB_BUSY_POLL_S
 QUOTE_LC=$(locale -a 2>/dev/null | grep -m1 -ixE 'c\.utf-?8|en_us\.utf-?8')   # a UTF-8 locale this box has, so shown commands keep accented names readable; none = escaped
-MODE=$1
+MODE=$1; SEL_ID=$2
+MOVE=false; [[ $MODE == move-plan || $MODE == move-run ]] && MOVE=true   # Data Move: only the PLAN section differs
+SEL_FILE=$RUN/selection.$SEL_ID.tsv   # only used when $SEL_ID is a valid id (checked in MAIN)
 
 ############################## CONFIG ##############################
 TOLERANCE_PCT=1; ITEM_DEPTH=1; MIN_FREE_GB=50; MAX_MOVE_GB=0
@@ -239,14 +246,16 @@ report() {
   done
 }
 
+item_paths() {   # dir depth -> NUL-separated paths exactly depth levels below dir; hidden names and paths with a newline or tab never appear
+  find "$1" -mindepth "$2" -maxdepth "$2" ! -name '.*' ! -path $'*\n*' ! -path $'*\t*' -print0
+}
 build_candidates() {  # disk -> "sizeKiB<TAB>path" NUL records, largest first
   local d=$1 dir share
   for dir in "$MNT/$d"/*/; do
     [[ -d $dir ]] || continue
     share=${dir%/}; share=${share##*/}
     share_eligible "$share" || continue
-    find "$MNT/$d/$share" -mindepth "$ITEM_DEPTH" -maxdepth "$ITEM_DEPTH" ! -name '.*' ! -path $'*\n*' ! -path $'*\t*' -print0 \
-      | xargs -0 -r du -sk --null -- 2>/dev/null
+    item_paths "$MNT/$d/$share" "$ITEM_DEPTH" | xargs -0 -r du -sk --null -- 2>/dev/null
   done | sort -z -t$'\t' -k1,1nr > "$RUN/cand.$d"
 }
 
@@ -262,7 +271,7 @@ progress_reader() {  # rsync --info=progress2 emits CR-separated updates
   done
 }
 rsync_argv() {  # src dst rel -> RSYNC_ARGV: the one definition of the move command; RSYNC_LINE: the same argv, shell-quoted
-  RSYNC_ARGV=(rsync -aHAX --remove-source-files --relative --info=progress2 --no-inc-recursive "$MNT/$1/./$3" "$MNT/$2/")
+  RSYNC_ARGV=(rsync -aHAX --remove-source-files --relative --ignore-existing --info=progress2 --no-inc-recursive "$MNT/$1/./$3" "$MNT/$2/")   # --ignore-existing: never overwrite a file on the destination
   LC_ALL=${QUOTE_LC:-C} printf -v RSYNC_LINE '%q ' "${RSYNC_ARGV[@]}"; RSYNC_LINE=${RSYNC_LINE% }   # C always exists: escaped, never a setlocale warning
 }
 run_rsync() {  # src dst rel
@@ -274,7 +283,7 @@ run_rsync() {  # src dst rel
 history() {  # idx result reason kib src dst start end rel
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >> "$RUN/history.tsv"
 }
-write_move_script() {  # plan.tsv -> moves.sh: the dry run's moves as the exact commands, to read; nothing runs it
+write_move_script() {  # [out] plan.tsv -> moves.sh (or out): the planned moves as the exact commands, to read; nothing runs it
   local idx sz src dst rel
   { printf '%s\n' '#!/bin/bash' \
       '# Array Rebalance - move plan from a dry run, for review only.' \
@@ -288,15 +297,217 @@ write_move_script() {  # plan.tsv -> moves.sh: the dry run's moves as the exact 
       rsync_argv "$src" "$dst" "$rel"
       printf '\n# %s  %s  %s -> %s\n%s\n' "$idx" "$(human "$sz")" "$MNT/$src/$rel" "$MNT/$dst/" "$RSYNC_LINE"
     done < "$RUN/plan.tsv"
-  } > "$RUN/moves.sh"
+  } > "${1:-$RUN/moves.sh}"
+}
+
+############################## DATA MOVE ##############################
+parent_blocked() {   # disk rel -> 0 when a path above rel on disk is a file or a link: rsync would fail on the file, or write through the link (both modes)
+  local p=$2
+  while [[ $p == */* ]]; do p=${p%/*}; [[ -L $MNT/$1/$p || ( -e $MNT/$1/$p && ! -d $MNT/$1/$p ) ]] && return 0; done
+  return 1
+}
+SEL_ITEMS=(); SEL_DESTS=(); declare -A FULL_SRC TICKED
+bad_rel() { [[ $1 == /* || $1 == */ || $1 == *//* || /$1/ == */./* || /$1/ == */../* ]]; }   # true for an absolute path or an empty, . or .. part
+read_selection() {   # $SEL_FILE -> SEL_ITEMS ("disk<TAB>rel"), SEL_DESTS, FULL_SRC. The engine does not trust the file: any bad line is fatal
+  local kind d rel extra p base a
+  local -A seen
+  [[ -f $SEL_FILE ]] || die "Bad selection: $SEL_FILE is missing"
+  while IFS=$'\t' read -r kind d rel extra || [[ -n $kind ]]; do
+    [[ -z $extra ]] || die "Bad selection: a line has more than three fields"
+    [[ $kind == item || $kind == dest ]] || die "Bad selection: unknown line '$kind'"
+    [[ -n $d && -n ${SIZE[$d]} ]] || die "Bad selection: $d is not an included array disk"
+    if [[ $kind == dest ]]; then
+      [[ -z $rel ]] || die "Bad selection: a dest line has a path"
+      SEL_DESTS+=("$d"); continue
+    fi
+    bad_rel "$rel" && die "Bad selection: $d/$rel is not a plain relative path"
+    p=$(realpath -e -- "$MNT/$d${rel:+/$rel}" 2>/dev/null) || die "Bad selection: $MNT/$d/$rel does not exist"
+    base=$(realpath -e -- "$MNT/$d")
+    [[ $p == "$base" || $p == "$base"/* ]] || die "Bad selection: $MNT/$d/$rel is outside $d"
+    [[ $rel != */* || $(realpath -e -- "$MNT/$d/${rel%/*}") == "$base/${rel%/*}" ]] || die "Bad selection: $MNT/$d/$rel has a symlink above it"   # the move goes to the literal path: a link above it would split one folder's content across two paths
+    [[ -n ${seen["$d/$rel"]} ]] && die "Bad selection: $d/$rel is listed twice"
+    seen["$d/$rel"]=1; SEL_ITEMS+=("$d"$'\t'"$rel")
+    [[ -z $rel ]] && FULL_SRC[$d]=1
+  done < "$SEL_FILE"
+  for a in "${SEL_ITEMS[@]}"; do   # no item inside another: walk each item's parents
+    d=${a%%$'\t'*}; rel=${a#*$'\t'}
+    while [[ -n $rel ]]; do
+      if [[ $rel == */* ]]; then rel=${rel%/*}; else rel=""; fi
+      [[ -n ${seen["$d/$rel"]} ]] && die "Bad selection: $d/${a#*$'\t'} is inside $d${rel:+/$rel}"
+    done
+  done
+  (( ${#SEL_ITEMS[@]} )) || die "Bad selection: no item to move"
+  (( ${#SEL_DESTS[@]} )) || die "Bad selection: no destination disk"
+}
+unit_conflict() {   # src dst rel -> 0 when moving rel would meet a file at the same path on dst, or a file where a folder is (or the reverse), or a file or link where dst needs a folder above rel
+  local s=$MNT/$1/$3 d=$MNT/$2/$3 t p
+  parent_blocked "$2" "$3" && return 0
+  [[ -e $d || -L $d ]] || return 1
+  while IFS= read -r -d '' p; do
+    t=${p%% *}; p=${p#* }; p=$d${p:+/$p}
+    [[ -e $p || -L $p ]] || continue
+    [[ $t == d && -d $p && ! -L $p ]] || return 0   # a file (or link) meets anything, or a folder meets a non-folder
+  done < <(find "$s" -printf '%y %P\0' 2>/dev/null)
+  return 1
+}
+ticked_near() {   # disk rel -> 0 when disk holds a ticked unit at rel, inside rel or above it (TICKED: 1 = a unit's path, 2 = a folder above one): sending rel there would swap data between two ticked disks
+  local p=$2
+  [[ -n ${TICKED["$1|$p"]} ]] && return 0
+  while [[ $p == */* ]]; do p=${p%/*}; [[ ${TICKED["$1|$p"]} == 1 ]] && return 0; done
+  return 1
+}
+left_behind() {   # path why -> counted in plan_left and, for the first 50, logged as PLAN-LEFT. The entry is never moved
+  (( plan_left++ < 50 )) && log "PLAN-LEFT  ${1//[$'\n\t']/?}  ($2)" >&2
+  return 0
+}
+expand_dir() {   # dir k -> NUL-separated units below dir: every entry k levels down, and every file or link above that. Hidden names and names with a tab or newline are left behind
+  local rec t y
+  while IFS= read -r -d '' rec; do
+    t=${rec%% *}; rec=${rec#* }
+    if [[ $t == L ]]; then left_behind "$rec" "hidden, or a tab or newline in the name"; continue; fi
+    y=${rec%% *}; rec=${rec#* }
+    if (( t == $2 )) || [[ $y != d ]]; then printf '%s\0' "$rec"; fi   # a folder above depth k is walked, never moved whole
+  done < <(find "$1" -mindepth 1 -maxdepth "$2" \( -name '.*' -o -name $'*\n*' -o -name $'*\t*' \) -prune -printf 'L %p\0' -o -printf '%d %y %p\0')
+}
+expand_units() {   # SEL_ITEMS -> $RUN/cand.units ("kib<TAB>path" NUL records, largest first). A whole disk, a share or a folder above ITEM_DEPTH splits into its items plus any file or link above item depth; a deeper folder or any file is one unit
+  local a d rel share n p
+  for a in "${SEL_ITEMS[@]}"; do
+    d=${a%%$'\t'*}; rel=${a#*$'\t'}; share=${rel%%/*}
+    if [[ -n $share ]] && ! share_eligible "$share"; then
+      log "PLAN-SKIP  $MNT/$d/$rel  (share excluded in settings)" >&2; (( plan_skipped++ )); continue
+    fi
+    n=${rel//[!\/]/}; n=$(( ${#n} + 1 )); [[ -z $rel ]] && n=0   # path depth: 0 = the whole disk, 1 = a share
+    if (( n == 0 )); then   # a whole disk: each eligible share expands; nothing else at the disk root moves
+      while IFS= read -r -d '' p; do
+        share=${p##*/}
+        if [[ $share == .* || $share == *[$'\n\t']* ]]; then left_behind "$p" "hidden, or a tab or newline in the name"
+        elif [[ ! -d $p || -L $p ]]; then left_behind "$p" "not in a share"
+        elif ! share_eligible "$share"; then left_behind "$p" "share excluded in settings"
+        else expand_dir "$p" "$ITEM_DEPTH"; fi
+      done < <(find "$MNT/$d" -mindepth 1 -maxdepth 1 -print0)
+    elif (( n <= ITEM_DEPTH )) && [[ -d $MNT/$d/$rel && ! -L $MNT/$d/$rel ]]; then
+      expand_dir "$MNT/$d/$rel" $(( ITEM_DEPTH + 1 - n ))
+    else
+      printf '%s\0' "$MNT/$d/$rel"   # one unit as it is
+    fi
+  done > "$RUN/cand.sel"
+  xargs -0 -r du -skl --null -- < "$RUN/cand.sel" 2>/dev/null | sort -z -t$'\t' -k1,1nr > "$RUN/cand.units"   # -l: a file hardlinked into two units counts in each (one du run would count it once)
+}
+plan_move() {   # Data Move planner: the ticked items onto the ticked disks. Writes plan.tsv; exits itself on an empty or failed plan (D5)
+  local sz path d rel share r recv why bad=0 item has rhas s
+  local -A planned_src   # "disk|item folder" -> source disks already planned onto that disk with that item folder
+  plan_count=0; plan_kib=0; plan_skipped=0; plan_left=0
+  : > "$RUN/plan.tsv"
+  read_selection
+  log "Scanning the selection (depth $ITEM_DEPTH)"
+  expand_units
+  (( plan_left > 50 )) && log "PLAN-LEFT  ... and $(( plan_left - 50 )) more, not listed"
+  while IFS=$'\t' read -r -d '' sz path; do   # where the ticked data sits now, before anything is placed
+    d=${path#"$MNT/"}; d=${d%%/*}; rel=${path#"$MNT/$d/"}
+    TICKED["$d|$rel"]=1
+    while [[ $rel == */* ]]; do rel=${rel%/*}; TICKED["$d|$rel"]=2; done
+  done < "$RUN/cand.units"
+  while IFS=$'\t' read -r -d '' sz path; do
+    d=${path#"$MNT/"}; d=${d%%/*}; rel=${path#"$MNT/$d/"}; share=${rel%%/*}
+    why=""
+    if ! item_static_ok "$path" why; then
+      log "PLAN-SKIP $(human "$sz")  $path  ($why)"; (( plan_skipped++ )); continue
+    fi
+    item=$(cut -d/ -f1-$(( ITEM_DEPTH + 1 )) <<< "$rel")   # the item folder (<share>/<item> at ITEM_DEPTH) this unit belongs to
+    recv=""; rhas=0
+    for r in "${SEL_DESTS[@]}"; do
+      [[ $r == "$d" ]] && continue                     # D3: never back to its own disk
+      [[ -n ${FULL_SRC[$r]} ]] && continue             # D3: never onto a disk ticked in full
+      ticked_near "$r" "$rel" && continue              # never onto a disk holding a ticked unit at, inside or above this path: no swap
+      (( AVAIL[$r] - sz < MIN_FREE_KB )) && continue   # the minimum free space floor
+      share_allows "$share" "$r" || continue
+      has=0; [[ -e $MNT/$r/$item || -n ${planned_src["$r|$item"]} ]] && has=1   # D2: prefer the disk that already holds the item folder
+      if [[ -z $recv ]] || (( has > rhas || (has == rhas && AVAIL[$r] > AVAIL[$recv]) )); then recv=$r; rhas=$has; fi   # D1: then the most room
+    done
+    if [[ -z $recv ]]; then
+      log "PLAN-NOFIT $(human "$sz")  $path  (no ticked disk has room above the minimum free space, other than ones holding a ticked item at this path)"; (( bad++ )); continue
+    fi
+    why=""   # D2: merge, never overwrite - neither a file already on the destination nor one another ticked item brings there
+    if unit_conflict "$d" "$recv" "$rel"; then why="a file already exists at the same path on $recv"
+    else
+      for s in ${planned_src["$recv|$item"]}; do
+        [[ $s == "$d" ]] && continue
+        unit_conflict "$d" "$s" "$rel" && { why="$s also sends a file with the same path to $recv"; break; }
+      done
+    fi
+    [[ -n $why ]] && { log "PLAN-CONFLICT $(human "$sz")  $path -> $recv  ($why)"; (( bad++ )); }
+    planned_src["$recv|$item"]+="$d "
+    (( plan_count++, plan_kib += sz ))
+    printf '%s\t%s\t%s\t%s\t%s\n' "$plan_count" "$sz" "$d" "$recv" "$rel" >> "$RUN/plan.tsv"
+    (( USED[$d] -= sz, AVAIL[$d] += sz, USED[$recv] += sz, AVAIL[$recv] -= sz ))
+    log "PLAN $plan_count  $(human "$sz")  $path  ->  $recv"
+    st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
+  done < "$RUN/cand.units"
+  rm -f "$RUN"/cand.*
+  st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
+  report "PROJECTED AFTER"
+  left=""; (( plan_left )) && left="; $plan_left left behind (hidden or odd names, outside a share or in an excluded share)"
+  summary="$plan_count move(s), $(human "$plan_kib") planned; $plan_skipped item(s) left out (in-progress, hardlinked or excluded share)$left"
+  log "Plan: $summary"
+  if (( bad )); then   # D5: nothing moves while any ticked item cannot be placed
+    write_move_script   # the move script shows what would have moved
+    die "$bad item(s) cannot be moved - they don't fit above the minimum free space, would overwrite a file, or would land on a ticked item at the same path. Nothing was moved; see the log"
+  fi
+  if (( plan_count == 0 )); then
+    msg="Nothing can be moved - $plan_skipped item(s) left out (in-progress, hardlinked or excluded share)$left, see log"
+    (( plan_skipped || plan_left )) || msg="Nothing to move - the ticked items hold nothing to move"
+    FINAL=done; st_set state done warn 1 msg "$msg"; notify warning "$msg"; exit 0
+  fi
+}
+
+############################## JOB HISTORY ##############################
+archive_run() {   # result -> $HIST/<started>-<mode>/ (meta, history.tsv, moves.sh, rebalance.log), built in a temp folder and renamed into place. Sets LAST_ID; returns 1 when any step fails
+  local s=${ST[started]:-$EPOCHSECONDS} tmp=$HIST/.tmp-$$
+  LAST_ID=""
+  while [[ -e $HIST/$s-$MODE ]]; do (( s++ )); done   # a run started in the same second as an archived one: never replace it
+  log "Saving the job history: $HIST/$s-$MODE"
+  rm -rf "$tmp"
+  if mkdir -p "$tmp" \
+    && printf '%s\n' "mode=$MODE" "started=${ST[started]}" "ended=$EPOCHSECONDS" "result=$1" "msg=${ST[msg]//$'\n'/ }" \
+         "plan_count=${ST[plan_count]:-0}" "plan_kib=${ST[plan_kib]:-0}" "done_count=${ST[done_count]:-0}" \
+         "done_kib=${ST[done_kib]:-0}" "skipped=${ST[skipped]:-0}" > "$tmp/meta" \
+    && { [[ ! -s $RUN/plan.tsv ]] || write_move_script "$tmp/moves.sh"; } \
+    && { [[ ! -f $RUN/history.tsv ]] || cp "$RUN/history.tsv" "$tmp/history.tsv"; } \
+    && cp "$LOG" "$tmp/rebalance.log" \
+    && mv -T "$tmp" "$HIST/$s-$MODE"; then
+    LAST_ID=$s-$MODE; return 0
+  fi
+  rm -rf "$tmp"; return 1
+}
+prune_history() {   # keep the newest 20 runs of this mode
+  local f n=0
+  while IFS= read -r f; do
+    (( ++n > 20 )) && rm -rf "${HIST:?}/$f"
+  done < <(ls -1 "$HIST" | grep -xE "[0-9]+-$MODE" | sort -t- -k1,1nr)
+}
+finish_run() {   # a real run is over: archive it, clear the run files, leave the page idle with last_* for the banner
+  local res msg
+  case $FINAL in
+    error) res=error; msg="Error - check the job history: ${ST[msg]}" ;;
+    stopped|aborted) res=$FINAL; msg="Stopped - see job history" ;;
+    *) if (( ${ST[skipped]:-0} )) || { $MOVE && (( plan_skipped + plan_left )); }; then   # a file skipped in the move loop; for a Data Move also an item left out or behind. Array Rebalance plan_skipped is not an error
+         res=error; msg="Finished, but some items were not moved - check the job history: ${ST[msg]}"
+       else res=success; msg="Move successful - ${ST[msg]}"; fi ;;
+  esac
+  if archive_run "$res"; then prune_history
+  else msg+=" - history could not be saved"; log "WARNING: could not save the job history to $HIST"; fi
+  rm -f "$RUN"/{control,plan.tsv,history.tsv,start.tsv,reads.prev,moves.sh}
+  ST=(); st_set state idle last_mode "$MODE" last_result "$res" last_msg "$msg" last_id "$LAST_ID"
 }
 
 ############################## MAIN ##############################
-[[ $MODE == plan || $MODE == run ]] || { echo "usage: $0 plan|run" >&2; exit 2; }
+case $MODE in plan|run|move-plan|move-run) ;; *) echo "usage: $0 plan|run|move-plan|move-run ID" >&2; exit 2 ;; esac
+$MOVE && [[ ! $SEL_ID =~ ^[0-9a-f]{16}$ ]] && { echo "usage: $0 $MODE ID (16 hex digits)" >&2; exit 2; }
 [[ $EUID -eq 0 || -n $RB_MNT ]] || { echo "must run as root" >&2; exit 1; }
 mkdir -p "$RUN"
 exec 9>"$RUN/lock"
-flock -n 9 || { echo "a rebalance is already running" >&2; exit 1; }
+flock -n 9 || { $MOVE && rm -f "$SEL_FILE"; echo "a rebalance is already running" >&2; exit 1; }
+find "$RUN" -maxdepth 1 -name 'selection.*.tsv' -mmin +60 -delete 2>/dev/null   # requests that never reached an engine
 
 [[ -f $LOG ]] && mv -f "$LOG" "$LOG.1"
 exec >>"$LOG" 2>&1
@@ -305,9 +516,14 @@ rm -f "$RUN"/{control,progress,plan.tsv,history.tsv,start.tsv,reads.prev,moves.s
 load_cfg
 
 on_exit() {
+  trap '' TERM INT HUP   # the run is ending: a late abort must not cut the archive short
   restore_wm
   rm -f "$RUN/progress" "$RUN"/cand.* "$RUN/pid"
-  [[ -z $FINAL ]] && st_set state error msg "Engine stopped unexpectedly - see log"
+  $MOVE && rm -f "$SEL_FILE"
+  [[ -z $FINAL ]] && { FINAL=error; st_set state error msg "Engine stopped unexpectedly - see log"; }
+  [[ $MODE == run || $MODE == move-run ]] || return 0   # dry runs are never archived
+  [[ $FINAL == done && ${plan_count:-0} == 0 ]] && return 0   # "Nothing to move": shown as today, not archived
+  finish_run
 }
 trap on_exit EXIT
 trap 'log "ABORT requested - stopping now"; FINAL=aborted; st_set state aborted msg "Aborted by user"; exit 143' TERM INT HUP
@@ -316,7 +532,7 @@ MIN_FREE_KB=$(( MIN_FREE_GB * 1024 * 1024 ))
 MAX_MOVE_KB=$(( MAX_MOVE_GB * 1024 * 1024 ))
 st_set state planning mode "$MODE" pid $$ started "$EPOCHSECONDS" tol_pct "$TOLERANCE_PCT" \
   plan_count 0 plan_kib 0 plan_skipped 0 done_count 0 done_kib 0 skipped 0 cur_idx 0 turbo off msg ""
-log "Array Rebalance - mode: $MODE"
+if $MOVE; then log "Data Move - mode: $MODE"; else log "Array Rebalance - mode: $MODE"; fi
 
 grep -q '^mdState="STARTED"' "$VAR_INI" 2>/dev/null || die "Array is not started"
 GLOBAL_INC=$(cfg_val shareUserInclude "$SHARE_CFG_DIR/share.cfg")
@@ -336,7 +552,8 @@ done
 st_set target_ppm "$ratio_ppm"
 report "BEFORE"
 
-# ---------- PLAN (simulated greedy, largest items first) ----------
+# ---------- PLAN ----------
+if $MOVE; then plan_move; else   # the rebalance planner below (simulated greedy, largest items first) runs for plan|run only
 declare -A EXHAUSTED DONE PLANNED_AT NOCAND
 plan_count=0; plan_kib=0; plan_skipped=0
 : > "$RUN/plan.tsv"
@@ -367,6 +584,7 @@ while :; do
       (( sz > def + TOL[$r] )) && continue
       (( AVAIL[$r] - sz < MIN_FREE_KB )) && continue
       [[ -e $MNT/$r/$rel || -n ${PLANNED_AT["$r|$rel"]} ]] && continue
+      parent_blocked "$r" "$rel" && continue
       share_allows "$share" "$r" || continue
       (( def > rbest )) && { rbest=$def; recv=$r; }
     done
@@ -403,7 +621,8 @@ if (( plan_count == 0 )); then   # EXHAUSTED = a disk was over tolerance but had
   else st_set state done msg "$msg"; notify normal "$msg"; fi
   exit 0
 fi
-if [[ $MODE == plan ]]; then
+fi   # end of the rebalance planner
+if [[ $MODE == plan || $MODE == move-plan ]]; then
   write_move_script
   FINAL=planned; st_set state planned msg "$summary"
   notify normal "Dry run: $summary"
@@ -418,8 +637,10 @@ while IFS=$'\t' read -r idx sz src dst rel; do
   wait_until_clear || break
   st_set cur_idx "$idx" cur_started "$EPOCHSECONDS" cur_cmd ""
   t0=$EPOCHSECONDS; reason=""
-  if   [[ ! -e $MNT/$src/$rel ]]; then reason="source no longer exists"
-  elif [[ -e $MNT/$dst/$rel ]];   then reason="already exists on $dst"
+  if   [[ ! -e $MNT/$src/$rel ]] && ! { $MOVE && [[ -L $MNT/$src/$rel ]]; }; then reason="source no longer exists"   # a broken link is still a link to move (Data Move only)
+  elif $MOVE && unit_conflict "$src" "$dst" "$rel"; then reason="a file already exists at the same path on $dst"
+  elif ! $MOVE && [[ -e $MNT/$dst/$rel ]]; then reason="already exists on $dst"
+  elif ! $MOVE && parent_blocked "$dst" "$rel"; then reason="a file or link is in the way above it on $dst"
   elif (( $(df_avail "$dst") - sz < MIN_FREE_KB )); then reason="not enough free space on $dst"
   else item_live_ok "$MNT/$src/$rel" reason
   fi
@@ -435,8 +656,9 @@ while IFS=$'\t' read -r idx sz src dst rel; do
   rm -f "$RUN/progress"
   [[ -d $MNT/$src/$rel ]] && find "$MNT/$src/$rel" -depth -type d -empty -delete
   if (( rc != 0 )) || [[ -e $MNT/$src/$rel ]]; then
-    history "$idx" fail "rsync exit $rc" "$sz" "$src" "$dst" "$t0" "$EPOCHSECONDS" "$rel"
-    die "Move failed (rsync exit $rc): $MNT/$src/$rel -> $dst - stopping"
+    why="rsync exit $rc"; (( rc )) || why="source still present - did a file appear on the destination?"   # rsync --ignore-existing skips such a file and exits 0
+    history "$idx" fail "$why" "$sz" "$src" "$dst" "$t0" "$EPOCHSECONDS" "$rel"
+    die "Move failed ($why): $MNT/$src/$rel -> $dst - stopping"
   fi
   history "$idx" done "" "$sz" "$src" "$dst" "$t0" "$EPOCHSECONDS" "$rel"
   (( done_count++, done_kib += sz ))
@@ -447,10 +669,16 @@ restore_wm
 read_disks
 report "AFTER"
 summary="$done_count of $plan_count moved ($(human "$done_kib")), $skipped skipped"
+lvl=normal
+if $MOVE && (( plan_skipped + plan_left )); then   # D5: a Data Move never leaves anything out or behind silently
+  (( plan_skipped )) && summary+=", $plan_skipped left out"
+  (( plan_left )) && summary+=", $plan_left left behind"
+  summary+=" - see log"; st_set warn 1; lvl=warning
+fi
 if (( STOP_REQ )); then
   FINAL=stopped; st_set state stopped cur_idx 0 msg "Stopped by user: $summary"
   log "Stopped by user: $summary"; notify normal "Stopped: $summary"
 else
   FINAL=done; st_set state done cur_idx 0 msg "$summary"
-  log "Done: $summary"; notify normal "Done: $summary"
+  log "Done: $summary"; notify "$lvl" "Done: $summary"
 fi

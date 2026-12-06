@@ -1,0 +1,355 @@
+Menu="Rebalance:2"
+Title="Data Move"
+Icon="balance-scale"
+Tag="balance-scale"
+Markdown="false"
+---
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/plugins/rebalance/include/common.css">
+
+<div class="rb" id="dm">
+  <div class="head">
+    <div>
+      <div class="eyebrow"><?=htmlspecialchars(strtoupper($var['NAME'] ?? 'UNRAID'))?> · UNRAID ARRAY</div>
+      <div class="title-row"><h1>Data Move</h1><span class="pill" id="dm-pill"><i></i><span>Loading</span></span><a class="pill localURL" id="dm-moves-pill" href="#dm-moves" hidden>View move script</a></div>
+      <div class="muted" id="dm-meta">&nbsp;</div>
+    </div>
+    <div class="actions" id="dm-actions"></div>
+  </div>
+
+  <div class="msg" id="dm-msg"></div>
+  <div class="chips" id="dm-chips"></div>
+
+  <div class="row">
+    <section class="card" style="flex:1.3 1 0">
+      <h2 class="label" id="dm-ov-label">Overall progress</h2>
+      <div style="display:flex;align-items:baseline;gap:16px;flex-wrap:wrap">
+        <div class="big" id="dm-pct">-</div>
+        <div class="soft" id="dm-pct-sub" style="font-size:16px"></div>
+      </div>
+      <div class="bar"><div id="dm-bar" style="width:0"></div></div>
+      <div class="stats">
+        <div class="stat"><div class="k">Moves</div><div class="v" id="dm-s-moves">-</div></div>
+        <div class="stat"><div class="k" id="dm-k-skip">Skipped (busy / linked)</div><div class="v" id="dm-s-skip">-</div></div>
+        <div class="stat"><div class="k" id="dm-k-avg">Average rate</div><div class="v" id="dm-s-avg">-</div></div>
+        <div class="stat"><div class="k" id="dm-k-eta">Finish (at current rate)</div><div class="v" id="dm-s-eta">-</div></div>
+      </div>
+    </section>
+    <section class="card" style="flex:1 1 0" id="dm-current"></section>
+  </div>
+
+  <div class="row">
+    <section class="card" style="flex:1 1 0">
+      <div class="cardhead"><h2 class="h2">Up next</h2><span class="muted" id="dm-q-meta" style="font-size:13px"></span></div>
+      <div class="list" id="dm-queue"></div>
+    </section>
+    <section class="card" style="flex:1 1 0">
+      <div class="cardhead"><h2 class="h2">Recently completed</h2><span class="muted" id="dm-h-meta" style="font-size:13px"></span></div>
+      <div class="list" id="dm-hist"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="cardhead"><h2 class="h2">Job history</h2><span class="muted" id="dm-runs-meta" style="font-size:13px"></span></div>
+    <div class="list" id="dm-runs"></div>
+  </section>
+
+  <div class="row panes">
+    <section class="card pane">
+      <div class="cardhead">
+        <div><h2 class="h2">Source</h2><div class="muted" style="font-size:13px">Tick a whole disk, a folder, or individual files.</div></div>
+        <div class="pane-tools"><button type="button" class="lnk" id="dm-src-collapse">Collapse all</button><button type="button" class="lnk" id="dm-src-clear">Clear</button></div>
+      </div>
+      <div class="legend"><span><i class="sw" style="background:var(--grey)"></i>Used</span><span><i class="sw out"></i>Ticked to move out</span></div>
+      <div class="lock" id="dm-src-lock" hidden>The selection is locked while the move runs.</div>
+      <div class="scroller" id="dm-tree"></div>
+      <div class="foot" id="dm-src-foot"></div>
+    </section>
+    <section class="card pane">
+      <div class="cardhead"><div><h2 class="h2">Destination</h2><div class="muted" style="font-size:13px">Tick one or more disks to receive it.</div></div></div>
+      <div class="legend"><span><i class="sw" style="background:var(--grey)"></i>Used</span><span><i class="sw in"></i>Incoming</span><span><i style="height:14px;border-left:2px dashed var(--mark)"></i>Minimum free space</span></div>
+      <div class="lock" id="dm-dst-lock" hidden>Destinations are locked while the move runs.</div>
+      <label class="selall" for="dm-dst-allcb"><input type="checkbox" id="dm-dst-allcb"><span>Select all disks</span><span class="muted" id="dm-dst-allnote"></span></label>
+      <div class="scroller" id="dm-dests"></div>
+      <div class="foot" id="dm-dst-foot"></div>
+    </section>
+  </div>
+
+  <section class="logbox">
+    <div style="display:flex;justify-content:space-between;align-items:baseline"><h2 class="label">Log</h2><span style="display:flex;gap:16px;flex-wrap:wrap"><a id="dm-script" href="/plugins/rebalance/include/script.php" target="_blank" rel="noopener" hidden>View move script</a><a href="/plugins/rebalance/include/log.php">Download full log</a></span></div>
+    <div class="loglines" id="dm-log"></div>
+  </section>
+
+  <section class="logbox" id="dm-moves" hidden>
+    <h2 class="label">Move script</h2>
+    <div class="loglines" id="dm-moves-text"></div>
+  </section>
+
+  <div class="muted" style="font-size:13px">Data Move uses the settings on the <a href="#" id="dm-settings-link">Array Rebalance tab</a>: minimum free space, item depth, share and disk exclusions, safety checks, turbo write and notifications.</div>
+</div>
+
+<script src="/plugins/rebalance/include/common.js"></script>
+<script>
+(function () {
+  var el = RB.el, fmtKiB = RB.fmtKiB, fmtDur = RB.fmtDur, KI = RB.KI, GI = RB.GI, TI = RB.TI;
+  var RATE = 100e6;   // bytes/s behind the selection's duration estimate: a typical disk-to-disk move
+  var $ = function (id) { return document.getElementById('dm-' + id); };
+  var S = null, DEST = {}, dirty = false, R;   // S: last status as this tab sees it; dirty: ticks changed since the last dry run
+
+  function cfgInt(k, dflt) { var v = parseInt(S.cfg[k], 10); return isNaN(v) ? dflt : v; }
+  function depth() { return Math.max(1, cfgInt('ITEM_DEPTH', 1)); }
+  function minFree() { return cfgInt('MIN_FREE_GB', 50) * GI; }   // KiB, the engine's MIN_FREE_KB
+  function disks() { return S.disks.filter(function (x) { return !x.excluded; }); }
+
+  /* ---------- source tree ---------- */
+  var TREE = null, svg = RB.svg;
+  function node(disk, rel, name, kind, kib, lvl, sel, excluded, why) {
+    return { disk: disk, rel: rel, name: name, kind: kind, kib: kib, depth: lvl, sel: sel, excluded: excluded, why: why || '', open: false, kids: null, loading: false, err: '' };
+  }
+  function load(n) {   // children come from browse.php one folder at a time, when the folder is opened
+    if (n.kids || n.loading || n.kind === 'file') return;
+    n.loading = true; n.err = '';
+    fetch(RB.BASE + 'browse.php?disk=' + encodeURIComponent(n.disk) + '&path=' + encodeURIComponent(n.rel), { cache: 'no-store' })
+      .then(function (r) { return r.json().catch(function () { throw new Error('Could not list this folder'); }); })   // e.g. the login page after a session timeout
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.msg);
+        n.kids = j.entries.map(function (e) {   // a ticked folder ticks its children as they load
+          return node(n.disk, n.rel ? n.rel + '/' + e.name : e.name, e.name, e.type, e.kib, n.depth + 1, n.sel && !e.excluded, e.excluded, e.why);
+        });
+      })
+      .catch(function (e) { n.err = e && e.message ? e.message : 'Could not list this folder'; })
+      .then(function () { n.loading = false; R.refresh(); });
+  }
+  function state(n) {   // 'all' | 'some' | 'none'; rows excluded in settings never count
+    if (n.excluded) return 'none';
+    var ks = (n.kids || []).filter(function (k) { return !k.excluded; });
+    if (!ks.length) return n.sel && !(n.kids || []).some(function (k) { return !k.why; }) ? 'all' : 'none';   // loaded children that are all excluded in settings: nothing to move; names that are not valid UTF-8 follow their folder
+    var a = 0, z = 0;
+    ks.forEach(function (k) { var s = state(k); if (s === 'all') a++; else if (s === 'none') z++; });
+    return a === ks.length ? 'all' : z === ks.length ? 'none' : 'some';
+  }
+  function setSel(n, v) { if (n.excluded) return; n.sel = v; (n.kids || []).forEach(function (k) { setSel(k, v); }); }
+  function picked() {   // what is sent: the minimal set of fully ticked nodes (a ticked folder, never its files)
+    var out = [];
+    (function walk(list) {
+      list.forEach(function (n) { var s = state(n); if (s === 'all') out.push(n); else if (s === 'some') walk(n.kids); });
+    })(TREE || []);
+    return out;
+  }
+  function units() {   // what the engine plans: a ticked disk, share or folder above Item depth splits into its items, plus any file or link above Item depth (files at the disk root are excluded rows: the engine leaves them behind)
+    var out = [], D = depth();
+    function add(n) {
+      if (n.kind !== 'file' && n.depth <= D && n.kids) {
+        n.kids.forEach(function (k) { if (!k.excluded || k.why) add(k); });
+        return;
+      }
+      out.push({ n: n, approx: n.kind !== 'file' && n.depth <= D });   // not expanded yet: previewed as one piece
+    }
+    picked().forEach(function (n) { add(n); });
+    return out.sort(function (a, b) { return b.n.kib - a.n.kib; });
+  }
+  function loaded(disk, rel) {   // the loaded tree node at disk/rel, or null
+    var n = (TREE || []).filter(function (x) { return x.disk === disk; })[0] || null;
+    rel.split('/').forEach(function (p) { n = n && n.kids ? n.kids.filter(function (k) { return k.name === p; })[0] || null : null; });
+    return n;
+  }
+  function renderTree(P, locked) {
+    if (!TREE) TREE = disks().map(function (x) { return node(x.name, '', x.name, 'disk', x.used, 0, false, false); });
+    TREE.forEach(function (n) { S.disks.forEach(function (x) { if (x.name === n.disk) n.kib = x.used; }); });
+    var box = $('tree'), top = box.scrollTop; box.textContent = '';
+    (function walk(list) {
+      list.forEach(function (n) {
+        var s = state(n), row = el('div', 'trow' + (s !== 'none' ? ' on' : ''));
+        var lead = el('div', 'tlead'); lead.style.paddingLeft = (n.depth * 18) + 'px';
+        var ch = el('button', 'chev' + (n.kind === 'file' || n.why ? ' blank' : '')); ch.type = 'button';
+        ch.setAttribute('aria-expanded', n.open ? 'true' : 'false'); ch.setAttribute('aria-label', (n.open ? 'Collapse ' : 'Expand ') + n.name);
+        ch.append(svg('M6 4l4 4-4 4', 'currentColor'));
+        ch.dataset.k = 'ch|' + n.disk + '/' + n.rel;
+        ch.addEventListener('click', function () { n.open = !n.open; if (n.open) load(n); R.refresh(); });
+        var cb = el('input'); cb.type = 'checkbox'; cb.checked = s === 'all'; cb.indeterminate = s === 'some'; cb.disabled = locked || n.excluded;
+        cb.setAttribute('aria-label', 'Move ' + n.disk + (n.rel ? '/' + n.rel : '')); cb.dataset.k = 'cb|' + n.disk + '/' + n.rel;
+        cb.addEventListener('change', function () { setSel(n, cb.checked); dirty = true; R.refresh(); });
+        lead.append(ch, cb);
+        if (n.kind === 'disk') {
+          var x = S.disks.filter(function (y) { return y.name === n.disk; })[0] || { used: 0, size: 1 }, out = P.outgoing[n.disk] || 0;
+          lead.append(el('span', 'dname', n.name));
+          var mini = el('div', 'mini'), u = el('i', 'used'); u.style.width = (x.used / x.size * 100) + '%'; mini.append(u);
+          if (out) { var og = el('i', 'out'); og.style.left = (Math.max(0, x.used - out) / x.size * 100) + '%'; og.style.width = (Math.min(out, x.used) / x.size * 100) + '%'; mini.append(og); }
+          lead.append(mini);
+          if (out) lead.append(el('span', 'delta o', '\u2212' + fmtKiB(out)));
+        } else {
+          var nm = el('span', 'tname ellip ' + (n.kind === 'file' ? 'file' : 'dir'), n.name); nm.title = n.disk + '/' + n.rel; lead.append(nm);
+          if (n.excluded) lead.append(el('span', 'muted', n.why || (n.depth === 1 && n.kind === 'file' ? 'not in a share' : 'excluded in settings')));
+        }
+        row.append(lead, el('div', 'tsize', n.loading ? 'loading\u2026' : n.err || fmtKiB(n.kib) + (n.kind === 'disk' ? ' used' : '')));
+        box.append(row);
+        if (n.open && n.kids) walk(n.kids);
+      });
+    })(TREE);
+    box.scrollTop = top;
+    $('src-lock').hidden = !locked; $('src-clear').disabled = locked;
+    var f = $('src-foot'); f.textContent = '';
+    var l = el('span'); l.append(el('b', null, String(P.units.length)), document.createTextNode(' item' + (P.units.length === 1 ? '' : 's') + ' from '), el('b', null, Object.keys(P.srcs).join(', ') || '-'));
+    var r = el('span'); r.append(el('b', null, fmtKiB(P.kib + P.unfitKiB)), document.createTextNode(' ticked'));
+    f.append(l, r);
+  }
+  $('src-clear').addEventListener('click', function () { (TREE || []).forEach(function (n) { setSel(n, false); }); dirty = true; R.refresh(); });
+  $('src-collapse').addEventListener('click', function () {
+    (function w(l) { l.forEach(function (n) { n.open = false; if (n.kids) w(n.kids); }); })(TREE || []);
+    R.refresh();
+  });
+  /* ---------- end source tree ---------- */
+
+  function itemOf(rel) { return rel.split('/').slice(0, depth() + 1).join('/'); }   // the item folder at Item depth
+  function fullDisks() { var f = {}; picked().forEach(function (n) { if (n.depth === 0) f[n.disk] = 1; }); return f; }
+  function destNames() {
+    var f = fullDisks();
+    return disks().filter(function (x) { return DEST[x.name] && !f[x.name]; }).map(function (x) { return x.name; });
+  }
+
+  // the engine's placement, previewed: largest first; a disk already holding the item folder, else the most room (D1-D3)
+  function plan() {
+    var us = units(), MIN = minFree(), full = fullDisks();
+    var room = {}, incoming = {}, outgoing = {}, srcs = {}, at = {}, moves = [], unfit = [];
+    disks().forEach(function (x) { room[x.name] = x.avail - MIN; incoming[x.name] = 0; outgoing[x.name] = 0; });
+    var held = {};   // "disk|path": 1 = a unit's path, 2 = a folder above one (the engine's TICKED)
+    us.forEach(function (u) {
+      outgoing[u.n.disk] += u.n.kib; srcs[u.n.disk] = 1; held[u.n.disk + '|' + u.n.rel] = u.approx ? 2 : 1;   // an unopened folder is split into its items by the engine, so it only sits above them
+      for (var p = u.n.rel; p.indexOf('/') !== -1; ) { p = p.slice(0, p.lastIndexOf('/')); held[u.n.disk + '|' + p] = 2; }
+    });
+    function near(disk, rel) {   // the engine's ticked_near: disk holds a ticked unit at, inside or above rel, so sending rel there would swap. shortcut: the same unopened folder ticked on two disks is refused whole here, while the engine splits it and refuses only items present on both - open the folder for an exact preview
+      if (held[disk + '|' + rel]) return true;
+      for (var p = rel; p.indexOf('/') !== -1; ) { p = p.slice(0, p.lastIndexOf('/')); if (held[disk + '|' + p] === 1) return true; }
+      return false;
+    }
+    var dests = disks().filter(function (x) { return DEST[x.name] && !full[x.name]; });
+    us.forEach(function (u) {
+      var n = u.n, item = itemOf(n.rel), best = null, bestHas = false;
+      dests.forEach(function (x) {
+        if (x.name === n.disk || room[x.name] < n.kib || near(x.name, n.rel)) return;
+        var has = !!at[x.name + '|' + item] || !!loaded(x.name, item);
+        if (!best || has > bestHas || (has === bestHas && room[x.name] > room[best])) { best = x.name; bestHas = has; }
+      });
+      if (!best) { unfit.push(n); return; }
+      room[best] -= n.kib; room[n.disk] += n.kib; incoming[best] += n.kib; at[best + '|' + item] = 1;
+      moves.push({ title: n.name, src: n.disk, dst: best, kib: n.kib, share: n.rel.split('/')[0], merge: bestHas });
+    });
+    return { units: us, srcs: srcs, full: full, dests: dests, moves: moves, unfit: unfit, incoming: incoming, outgoing: outgoing,
+      approx: us.some(function (u) { return u.approx; }),
+      kib: moves.reduce(function (t, m) { return t + m.kib; }, 0), unfitKiB: unfit.reduce(function (t, n) { return t + n.kib; }, 0) };
+  }
+
+  function listItem(m) {
+    var it = el('div', 'item'), l = el('div'); l.style.minWidth = '0';
+    l.append(el('div', 't ellip', m.title), el('div', 'r', m.src + ' \u2192 ' + m.dst + (m.share ? ' \u00b7 ' + m.share : '') + (m.merge ? ' \u00b7 merges into existing folder' : '')));
+    var sz = el('div', 'mono soft', fmtKiB(m.kib)); sz.style.cssText = 'font-size:13px;white-space:nowrap';
+    it.append(l, sz); return it;
+  }
+
+  function renderDests(P, locked) {
+    var box = $('dests'), top = box.scrollTop, MIN = minFree(); box.textContent = '';
+    var ax = el('div', 'xrow axis');
+    ['', 'DISK', 'SIZE', 'USED \u2192 AFTER', 'AFTER', 'INCOMING'].forEach(function (t, i) {
+      var s = el('span', i === 2 ? 'dsz' : null, t); if (i === 2 || i >= 4) s.style.textAlign = 'right'; ax.append(s);
+    });
+    box.append(ax);
+    disks().forEach(function (x) {
+      var src = !!P.full[x.name], on = !!DEST[x.name] && !src, inc = P.incoming[x.name] || 0;
+      var row = el('div', 'xrow' + (on ? ' on' : '') + (src ? ' src' : ''));
+      var cb = el('input'); cb.type = 'checkbox'; cb.id = 'dm-dst-' + x.name; cb.checked = on; cb.disabled = src || locked;
+      cb.setAttribute('aria-label', 'Move to ' + x.name); cb.dataset.k = 'dst|' + x.name;
+      cb.addEventListener('change', function () { DEST[x.name] = cb.checked; dirty = true; R.refresh(); });
+      var nm = el('label', 'mono', x.name); nm.htmlFor = cb.id; nm.style.fontSize = '14px';
+      var sz = el('div', 'muted dsz', (x.size / TI).toFixed(1) + ' TiB'); sz.style.cssText = 'font-size:12px;text-align:right';
+      var tr = el('div', 'xtrack'), u = el('i', 'used'); u.style.width = (x.used / x.size * 100) + '%'; tr.append(u);
+      if (inc) { var i = el('i', 'in'); i.style.left = (x.used / x.size * 100) + '%'; i.style.width = (inc / x.size * 100) + '%'; tr.append(i); }
+      var lim = el('i'); lim.style.cssText = 'left:' + (Math.max(0, x.size - MIN) / x.size * 100) + '%;top:-3px;bottom:-3px;border-left:2px dashed var(--mark);border-radius:0'; tr.append(lim);
+      var after = el('div', 'num', ((x.used + inc) / x.size * 100).toFixed(1) + '%');
+      var dl = el('div', 'num delta' + (inc ? ' i' : ''), src ? '' : inc ? '+' + fmtKiB(inc) : on ? '\u2014' : '');
+      if (src) dl.append(el('span', 'tag', 'source'));
+      if (on && !inc) dl.style.color = 'var(--muted)';
+      row.append(cb, nm, sz, tr, after, dl);
+      box.append(row);
+    });
+    box.scrollTop = top;
+    $('dst-lock').hidden = !locked;
+    var avail = disks().filter(function (x) { return !P.full[x.name]; }), nOn = avail.filter(function (x) { return DEST[x.name]; }).length, all = $('dst-allcb');
+    all.checked = avail.length > 0 && nOn === avail.length; all.indeterminate = nOn > 0 && nOn < avail.length; all.disabled = locked || !avail.length;
+    $('dst-allnote').textContent = nOn + ' of ' + avail.length + ' available';
+    var free = P.dests.reduce(function (t, x) { return t + Math.max(0, x.avail - MIN); }, 0);
+    var f = $('dst-foot'); f.textContent = '';
+    var l = el('span'); l.append(el('b', null, String(P.dests.length)), document.createTextNode(' disk' + (P.dests.length === 1 ? '' : 's') + ' ticked'));
+    var r = el('span'); r.append(el('b', null, fmtKiB(free)), document.createTextNode(' usable above the ' + (MIN / GI) + ' GB floor'));
+    f.append(l, r);
+  }
+
+  function renderSelection(o, P) {   // Selecting: the cards show the ticked selection and a live preview of the plan
+    var n = P.units.length;
+    if (!o.other && !o.last && o.state !== 'error' && o.state !== 'stale') {   // a finished run's banner stays until dismissed
+      if (n && !P.dests.length) R.setMsg('Tick at least one destination disk.', 'warn');
+      else if (P.unfit.length) R.setMsg(P.unfit.length + ' item' + (P.unfit.length === 1 ? '' : 's') + ' (' + fmtKiB(P.unfitKiB) + ') won\u2019t fit on the ticked destinations above the minimum free space, or a ticked destination holds a ticked item at that path.' + (P.approx ? ' Some ticked folders are not expanded yet, so this is a rough preview - the dry run is exact.' : ''), 'warn');
+      else if (!n && !o.msg) R.setMsg('Tick what to move in Source, then where it goes in Destination.');
+    }
+    $('ov-label').textContent = 'Selection';
+    $('pct').textContent = n ? fmtKiB(P.kib + P.unfitKiB) : '-';
+    $('pct-sub').textContent = n ? 'in ' + n + ' item' + (n === 1 ? '' : 's') + ', not started' : 'Nothing ticked yet';
+    $('bar').style.width = '0';
+    $('s-moves').textContent = P.moves.length ? String(P.moves.length) : '-';
+    $('k-skip').textContent = 'Won\u2019t fit'; $('s-skip').textContent = n ? String(P.unfit.length) : '-';
+    $('s-skip').style.color = P.unfit.length ? 'var(--amber-t)' : '';
+    $('k-avg').textContent = 'Destinations'; $('s-avg').textContent = String(P.dests.length);
+    $('k-eta').textContent = 'Est. duration (at 100 MB/s)'; $('s-eta').textContent = P.kib ? '\u2248 ' + fmtDur(P.kib * KI / RATE) : '-';
+    var q = $('queue'); q.textContent = '';
+    $('q-meta').textContent = P.moves.length ? P.moves.length + ' items \u00b7 ' + fmtKiB(P.kib) + ' \u00b7 preview' : '';
+    if (!P.moves.length) q.append(el('div', 'empty', 'Tick items and a destination to see the plan.'));
+    P.moves.slice(0, 6).forEach(function (m) { q.append(listItem(m)); });
+    if (P.moves.length > 6) q.append(el('div', 'empty', '+ ' + (P.moves.length - 6) + ' more'));
+  }
+  function activeLabels() {   // a run or a dry-run plan: the cards read exactly as on the Rebalance tab
+    $('ov-label').textContent = 'Overall progress';
+    $('k-skip').textContent = 'Skipped (busy / linked)'; $('s-skip').style.color = '';
+    $('k-avg').textContent = 'Average rate';
+    $('k-eta').textContent = 'Finish (at current rate)';
+  }
+
+  var ran = 0;   // 1 = a real move was started, 2 = and has been seen running; shortcut: a run that ends between two polls is never seen, the tree then reloads on the next page load
+  function render(o) {
+    S = o;
+    var locked = RB.ACTIVE.indexOf(o.state) >= 0, P = plan();
+    if (locked && ran === 1) ran = 2;
+    if (!locked && ran === 2) { TREE = null; ran = 0; }   // the move is over: list the folders again rather than show what has left
+    var a = document.activeElement, k = a && a.dataset ? a.dataset.k : null;   // the rebuild below destroys the focused control
+    renderTree(P, locked); renderDests(P, locked);
+    if (k) { var e = [].filter.call(document.querySelectorAll('[data-k]'), function (x) { return x.dataset.k === k; })[0]; if (e && e !== a) e.focus({ preventScroll: true }); }
+    if (!locked && (o.state !== 'planned' || dirty)) renderSelection(o, P); else activeLabels();
+  }
+
+  $('dst-allcb').addEventListener('change', function () {
+    if (!S) return;
+    var on = this.checked, full = fullDisks();
+    disks().forEach(function (x) { if (!full[x.name]) DEST[x.name] = on; });
+    dirty = true; R.refresh();
+  });
+  $('settings-link').addEventListener('click', function (e) {
+    e.preventDefault();
+    var t = document.getElementById('tab1');
+    if (t) t.click(); else document.getElementById('rb').scrollIntoView();
+  });
+
+  R = RB.dashboard('dm', {
+    csrf: "<?=$var['csrf_token']?>", move: true,
+    otherName: 'Array Rebalance', otherTab: 'tab1', otherRoot: 'rb', otherBusy: 'A rebalance is running.',
+    ask: { 'move-run': 'Start moving the ticked items now? The plan is rebuilt from the current disk usage first, and nothing moves if any item doesn\u2019t fit or would overwrite a file.' },
+    idle: function () {
+      var ok = !!S && picked().length > 0 && destNames().length > 0;
+      return [['Dry run', 'move-plan', '', !ok], ['Start move', 'move-run', 'primary', !ok]];
+    },
+    extra: function (action) {
+      if (action !== 'move-plan' && action !== 'move-run') return null;
+      dirty = false; if (action === 'move-run') ran = 1;
+      return { items: JSON.stringify(picked().map(function (n) { return { disk: n.disk, rel: n.rel }; })), dests: JSON.stringify(destNames()) };
+    },
+    render: render
+  });
+})();
+</script>
