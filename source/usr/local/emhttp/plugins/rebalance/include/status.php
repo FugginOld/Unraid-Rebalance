@@ -97,7 +97,7 @@ foreach ($plan as $i => $p) {
   if (count($queue) < 6) $queue[] = $p;
 }
 
-/* ---------- disks (live df; zfs list for ZFS disks) ---------- */
+/* ---------- disks (live df) ---------- */
 $excluded = csv($cfg['EXCLUDE_DISKS'] ?? '');
 $mounts = [];
 foreach (lines('/proc/mounts') as $m) { $f = explode(' ', $m); if (isset($f[1])) $mounts[$f[1]] = true; }
@@ -109,18 +109,11 @@ foreach (lines("$run/start.tsv") as $l) { $f = explode("\t", $l); if (count($f) 
 $disks = [];
 if ($paths) {
   $out = [];
-  exec('df -k --output=target,fstype,source,size,used,avail ' . implode(' ', array_map('escapeshellarg', $paths)) . ' 2>/dev/null', $out);
+  exec('df -k --output=target,size,used,avail ' . implode(' ', array_map('escapeshellarg', $paths)) . ' 2>/dev/null', $out);
   $byPath = [];
   foreach (array_slice($out, 1) as $row) {
     $f = preg_split('/\s+/', trim($row));
-    if (count($f) < 6) continue;
-    if ($f[1] === 'zfs') {   /* df counts only the pool's root dataset, and the shares are child datasets (#12) */
-      $z = [];
-      exec('zfs list -Hp -o used,avail ' . escapeshellarg($f[2]) . ' 2>/dev/null', $z);
-      if (!preg_match('/^(\d+)\s+(\d+)$/', $z[0] ?? '', $m)) continue;
-      $used = intdiv((int)$m[1], 1024); $avail = intdiv((int)$m[2], 1024);
-      $byPath[$f[0]] = [$used + $avail, $used, $avail];
-    } else $byPath[$f[0]] = [(int)$f[3], (int)$f[4], (int)$f[5]];
+    if (count($f) >= 4) $byPath[$f[0]] = [(int)$f[1], (int)$f[2], (int)$f[3]];
   }
   foreach ($paths as $p) {
     if (!isset($byPath[$p])) continue;

@@ -1,7 +1,6 @@
 #!/bin/bash
 # Integration test: runs the real engine and status endpoint against a fake 4-disk array.
 #   - stub df: fixed disk sizes, "used" = du of each fake disk directory
-#   - stub zfs: a disk with a $T/zfs/<disk> marker is ZFS - df then sees only its near-empty root dataset
 #   - covers: CRLF share configs, share exclusions, collisions, hardlink and in-progress skips,
 #     plan / run, real rsync moves, pause / resume / stop, abort, status.php JSON
 # Usage: bash tests/engine_test.sh      (needs bash, rsync, php, python3)
@@ -31,29 +30,20 @@ arch() { printf '%s' "$T/hist/$(st last_id)"; }   # the job history folder of th
 meta() { sed -n "s/^$1=//p" "$(arch)/meta" 2>/dev/null; }
 
 make_fixture() {
-  rm -rf "$T/mnt" "$T/run" "$T/sizes" "$T/cfg" "$T/bin" "$T/zfs" "$T/notify.log"
-  mkdir -p "$T/bin" "$T/sizes" "$T/run" "$T/cfg/shares" "$T/zfs"
+  rm -rf "$T/mnt" "$T/run" "$T/sizes" "$T/cfg" "$T/bin" "$T/notify.log"
+  mkdir -p "$T/bin" "$T/sizes" "$T/run" "$T/cfg/shares"
   cat > "$T/bin/df" <<EOF
 #!/bin/bash
 fields=""; paths=()
 for a in "\$@"; do case \$a in -k) ;; --output=*) fields=\${a#--output=};; *) paths+=("\$a");; esac; done
 IFS=, read -ra F <<< "\$fields"; echo "\${F[*]}"
 for p in "\${paths[@]}"; do
-  d=\${p##*/}; size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "\$p" | cut -f1); avail=\$((size - used)); row=(); fstype=xfs; src=/dev/\$d
-  if [[ -e "$T/zfs/\$d" ]]; then fstype=zfs; src=\$d; used=128; size=\$((avail + used)); fi
-  for f in "\${F[@]}"; do case \$f in target) row+=("\$p");; fstype) row+=("\$fstype");; source) row+=("\$src");; size) row+=("\$size");; used) row+=("\$used");; avail) row+=("\$avail");; esac; done
+  d=\${p##*/}; size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "\$p" | cut -f1); avail=\$((size - used)); row=()
+  for f in "\${F[@]}"; do case \$f in target) row+=("\$p");; size) row+=("\$size");; used) row+=("\$used");; avail) row+=("\$avail");; esac; done
   echo "\${row[*]}"
 done
 EOF
   chmod +x "$T/bin/df"
-  cat > "$T/bin/zfs" <<EOF
-#!/bin/bash
-# zfs list -Hp -o used,avail <pool>: bytes, child datasets included
-d=\${!#}; [[ -e "$T/zfs/\$d" && ! -e "$T/zfs.broken" ]] || exit 1
-size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "$T/mnt/\$d" | cut -f1)
-printf '%s\t%s\n' \$((used * 1024)) \$(((size - used) * 1024))
-EOF
-  chmod +x "$T/bin/zfs"
   printf '#!/bin/bash\necho "$*" >> "%s/notify.log"\n' "$T" > "$T/bin/notify"; chmod +x "$T/bin/notify"   # records each notify call: ... -i <level>
   local M=$T/mnt
   mk() { mkdir -p "$M/$1/$2"; dd if=/dev/urandom of="$M/$1/$2/data.bin" bs=4k count=$(( $3 / 4 )) status=none; }
@@ -717,21 +707,6 @@ for _ in $(seq 20); do [[ $(st state) == idle ]] && break; sleep 0.25; done
 check "an abort is archived and leaves the page idle" '[[ $(st state) == idle && $(st last_result) == aborted && $(meta result) == aborted && $(st last_msg) == "Stopped - see job history" ]]'
 check "engine process group is gone"         '[[ -z $(ps -eo pgid=,stat= | awk -v g="$pid" '"'"'$1==g && $2 !~ /Z/'"'"') ]]'    # zombies await reaping by init
 check "pid file cleaned up"                  '[[ ! -f $T/run/pid ]]'
-
-echo "== ZFS array disks are sized from the pool, not the root dataset"
-disks_json() { php "$STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); print([(x['name'],x['size'],x['used'],x['avail']) for x in d['disks']], d['target_pct'])"; }
-make_fixture; bash "$ENGINE" plan >/dev/null 2>&1
-want_plan=$(cat "$T/run/plan.tsv"); want_start=$(cat "$T/run/start.tsv"); want_json=$(disks_json)
-touch "$T/zfs/disk1" "$T/zfs/disk3"
-bash "$ENGINE" plan >/dev/null 2>&1; rc=$?
-check "engine reads the same sizes from ZFS disks"      '[[ $rc == 0 && $(cat "$T/run/start.tsv") == "$want_start" ]]'
-check "ZFS disks get the same plan"                     '[[ -n $want_plan && $(cat "$T/run/plan.tsv") == "$want_plan" ]]'
-check "status.php reports the same sizes for ZFS disks" '[[ -n $want_json && $(disks_json) == "$want_json" ]]'
-touch "$T/zfs.broken"
-bash "$ENGINE" plan >/dev/null 2>&1; rc=$?
-check "unreadable ZFS usage stops the plan"             '[[ $rc == 1 && $(st state) == error && $(st msg) == "Cannot read ZFS usage of disk1" ]]'
-check "status.php leaves out a disk it cannot size"     'php "$STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); assert [x[\"name\"] for x in d[\"disks\"]] == [\"disk2\",\"disk4\"]"'
-rm -f "$T/zfs.broken"
 
 echo
 if (( FAILS )); then echo "$FAILS check(s) failed"; echo "--- engine log:"; cat "$T/rb.log"; exit 1; fi
