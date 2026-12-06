@@ -221,12 +221,17 @@ item_live_ok() {     # checks that must be made right before the move
 declare -A SIZE USED AVAIL TARGET TOL
 DISKS=()
 read_disks() {
-  local d s u a
+  local d fs src s u a
   DISKS=()
   while read -r d; do
     [[ -n $RB_MNT ]] || mountpoint -q "$MNT/$d" || continue
     [[ -n $EXCLUDE_DISKS ]] && in_csv "$d" "$EXCLUDE_DISKS" && continue
-    read -r s u a < <(df -k --output=size,used,avail "$MNT/$d" | tail -1)
+    read -r fs src s u a < <(df -k --output=fstype,source,size,used,avail "$MNT/$d" | tail -1)
+    if [[ $fs == zfs ]]; then   # df counts only the pool's root dataset, and the shares are child datasets (#12)
+      read -r u a < <(zfs list -Hp -o used,avail "$src" 2>/dev/null)
+      [[ $u =~ ^[0-9]+$ && $a =~ ^[0-9]+$ ]] || die "Cannot read ZFS usage of $d"
+      (( u /= 1024, a /= 1024, s = u + a ))
+    fi
     SIZE[$d]=$s; USED[$d]=$u; AVAIL[$d]=$a; DISKS+=("$d")
   done < <(for p in "$MNT"/disk[0-9]*; do [[ -d $p ]] && echo "${p##*/}"; done | sort -V)
 }
