@@ -593,6 +593,16 @@ check "browse.php lists a folder with sizes" 'browse disk1 movies | python3 -c "
 check "browse.php lists a file with its size" 'browse disk1 "movies/Movie One (2020)" | python3 -c "import json,sys; e=json.load(sys.stdin)[\"entries\"]; assert e==[{\"name\":\"data.bin\",\"type\":\"file\",\"kib\":400,\"excluded\":False}], e"'
 check "browse.php marks shares excluded in settings" 'browse disk1 "" | python3 -c "import json,sys; e={x[\"name\"]: x[\"excluded\"] for x in json.load(sys.stdin)[\"entries\"]}; assert e[\"downloads\"] and not e[\"tv\"] and not e[\"movies\"], e"'
 rm -rf "$T/mnt/cache"
+badname=$'Bad\xffName'   # not valid UTF-8: the browser gets it altered, so ticking it alone could never name the real entry (#11)
+echo b > "$T/mnt/disk1/movies/$badname"
+check "browse.php shows a name that is not valid UTF-8 as untickable, with the reason" 'browse disk1 movies | python3 -c "import json,sys; e={x[\"name\"]: x for x in json.load(sys.stdin)[\"entries\"]}; b=e[\"Bad�Name\"]; assert b[\"excluded\"] is True and \"UTF-8\" in b[\"why\"], b; assert all(\"why\" not in x for k, x in e.items() if k != \"Bad�Name\"), e"'
+sel $'item\tdisk1\tmovies' $'dest\tdisk3'
+engm move-plan
+check "a ticked parent folder still plans the entry that is not valid UTF-8" 'grep -qa "Bad.Name" "$T/run/plan.tsv"'
+rm -f "$T/mnt/disk1/movies/$badname"
+echo b > "$T/mnt/disk1/$badname"
+check "browse.php keeps the usual reason for a name that is not valid UTF-8 where it was already excluded" 'browse disk1 "" | python3 -c "import json,sys; e={x[\"name\"]: x for x in json.load(sys.stdin)[\"entries\"]}; b=e[\"Bad\ufffdName\"]; assert b[\"excluded\"] is True and \"why\" not in b, b"'
+rm -f "$T/mnt/disk1/$badname"
 
 echo "== action.php move-plan"
 make_fixture

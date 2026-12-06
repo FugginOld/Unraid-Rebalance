@@ -103,8 +103,8 @@ Markdown="false"
 
   /* ---------- source tree ---------- */
   var TREE = null, svg = RB.svg;
-  function node(disk, rel, name, kind, kib, lvl, sel, excluded) {
-    return { disk: disk, rel: rel, name: name, kind: kind, kib: kib, depth: lvl, sel: sel, excluded: excluded, open: false, kids: null, loading: false, err: '' };
+  function node(disk, rel, name, kind, kib, lvl, sel, excluded, why) {
+    return { disk: disk, rel: rel, name: name, kind: kind, kib: kib, depth: lvl, sel: sel, excluded: excluded, why: why || '', open: false, kids: null, loading: false, err: '' };
   }
   function load(n) {   // children come from browse.php one folder at a time, when the folder is opened
     if (n.kids || n.loading || n.kind === 'file') return;
@@ -114,7 +114,7 @@ Markdown="false"
       .then(function (j) {
         if (!j.ok) throw new Error(j.msg);
         n.kids = j.entries.map(function (e) {   // a ticked folder ticks its children as they load
-          return node(n.disk, n.rel ? n.rel + '/' + e.name : e.name, e.name, e.type, e.kib, n.depth + 1, n.sel && !e.excluded, e.excluded);
+          return node(n.disk, n.rel ? n.rel + '/' + e.name : e.name, e.name, e.type, e.kib, n.depth + 1, n.sel && !e.excluded, e.excluded, e.why);
         });
       })
       .catch(function (e) { n.err = e && e.message ? e.message : 'Could not list this folder'; })
@@ -123,7 +123,7 @@ Markdown="false"
   function state(n) {   // 'all' | 'some' | 'none'; rows excluded in settings never count
     if (n.excluded) return 'none';
     var ks = (n.kids || []).filter(function (k) { return !k.excluded; });
-    if (!ks.length) return n.sel && !(n.kids && n.kids.length) ? 'all' : 'none';   // loaded children that are all excluded: nothing to move
+    if (!ks.length) return n.sel && !(n.kids || []).some(function (k) { return !k.why; }) ? 'all' : 'none';   // loaded children that are all excluded in settings: nothing to move; names that are not valid UTF-8 follow their folder
     var a = 0, z = 0;
     ks.forEach(function (k) { var s = state(k); if (s === 'all') a++; else if (s === 'none') z++; });
     return a === ks.length ? 'all' : z === ks.length ? 'none' : 'some';
@@ -140,7 +140,7 @@ Markdown="false"
     var out = [], D = depth();
     function add(n) {
       if (n.kind !== 'file' && n.depth <= D && n.kids) {
-        n.kids.forEach(function (k) { if (!k.excluded) add(k); });
+        n.kids.forEach(function (k) { if (!k.excluded || k.why) add(k); });
         return;
       }
       out.push({ n: n, approx: n.kind !== 'file' && n.depth <= D });   // not expanded yet: previewed as one piece
@@ -161,7 +161,7 @@ Markdown="false"
       list.forEach(function (n) {
         var s = state(n), row = el('div', 'trow' + (s !== 'none' ? ' on' : ''));
         var lead = el('div', 'tlead'); lead.style.paddingLeft = (n.depth * 18) + 'px';
-        var ch = el('button', 'chev' + (n.kind === 'file' ? ' blank' : '')); ch.type = 'button';
+        var ch = el('button', 'chev' + (n.kind === 'file' || n.why ? ' blank' : '')); ch.type = 'button';
         ch.setAttribute('aria-expanded', n.open ? 'true' : 'false'); ch.setAttribute('aria-label', (n.open ? 'Collapse ' : 'Expand ') + n.name);
         ch.append(svg('M6 4l4 4-4 4', 'currentColor'));
         ch.dataset.k = 'ch|' + n.disk + '/' + n.rel;
@@ -179,7 +179,7 @@ Markdown="false"
           if (out) lead.append(el('span', 'delta o', '\u2212' + fmtKiB(out)));
         } else {
           var nm = el('span', 'tname ellip ' + (n.kind === 'file' ? 'file' : 'dir'), n.name); nm.title = n.disk + '/' + n.rel; lead.append(nm);
-          if (n.excluded) lead.append(el('span', 'muted', n.depth === 1 && n.kind === 'file' ? 'not in a share' : 'excluded in settings'));
+          if (n.excluded) lead.append(el('span', 'muted', n.why || (n.depth === 1 && n.kind === 'file' ? 'not in a share' : 'excluded in settings')));
         }
         row.append(lead, el('div', 'tsize', n.loading ? 'loading\u2026' : n.err || fmtKiB(n.kib) + (n.kind === 'disk' ? ' used' : '')));
         box.append(row);

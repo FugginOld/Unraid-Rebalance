@@ -31,6 +31,8 @@ foreach (scandir($dir) ?: [] as $name) {
   $kib = $isDir ? ($du[$p] ?? 0) : (int)ceil(((@lstat($p) ?: [])['blocks'] ?? 0) / 2);   /* a file: allocated size, as du counts it */
   /* at the disk root only shares can be ticked; shares excluded by settings are shown but not tickable */
   $excluded = $path === '' && (!$isDir || in_array($name, $exc, true) || ($inc && !in_array($name, $inc, true)));
-  $entries[] = ['name' => $name, 'type' => $isDir ? 'dir' : 'file', 'kib' => $kib, 'excluded' => $excluded];
+  $e = ['name' => $name, 'type' => $isDir ? 'dir' : 'file', 'kib' => $kib, 'excluded' => $excluded];
+  if (!$excluded && !preg_match('//u', $name)) { $e['excluded'] = true; $e['why'] = 'name is not valid UTF-8 - tick its folder to move it'; }   /* the page would send the altered name back, which names nothing on the disk */
+  $entries[] = $e;
 }
 done(200, ['ok' => true, 'entries' => $entries]);
