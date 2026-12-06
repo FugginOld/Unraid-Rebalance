@@ -17,7 +17,7 @@
         icon="balance-scale" min="6.12.0" support="https://github.com/&author;/&repo;/issues">
 
 <CHANGES>
-###2026.10.17###
+###2026.12.06###
 **Added**
 - Data Move tab beside Array Rebalance: tick whole disks, folders or files
   in a Source tree, tick one or more receiving disks, dry-run, then start.
@@ -37,10 +37,25 @@
   such as .Recycle.Bin, names with a tab or line break, files at the disk
   root, excluded shares) are listed in the log; the dry run counts them and
   a finished run shows as a warning.
+- Job history on both tabs: each finished real run is kept on the flash
+  drive (the newest 20 per tab) and listed under Job history, where it
+  expands to its per-file results, move script and log. A finished run
+  leaves the page idle with a result banner you can Dismiss, and a dry
+  run's plan can be discarded.
 
 **Fixed**
 - A move stopped because a file appeared on the destination now says
   "source still present" instead of "rsync exit 0".
+- A rebalance no longer plans a move onto a disk where a file or link sits
+  at a parent path of the destination (rsync would fail on the file), and
+  checks again right before each move. (#9)
+- Data Move: a start refused because a run was already active could replace
+  the selection that run was about to read. Each request now has its own
+  selection file. (#10)
+- Data Move: a folder or file whose name is not valid UTF-8 is shown greyed
+  out with a note, instead of failing with "no longer exists" when ticked on
+  its own. It still moves when its parent folder is ticked. (#11)
+- Tighter gaps and padding across both tabs.
 
 ###2026.09.28###
 **Added**
