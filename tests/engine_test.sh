@@ -588,7 +588,7 @@ echo b > "$T/mnt/disk1/movies/$badname"
 check "browse.php shows a name that is not valid UTF-8 as untickable, with the reason" 'browse disk1 movies | python3 -c "import json,sys; e={x[\"name\"]: x for x in json.load(sys.stdin)[\"entries\"]}; b=e[\"Bad�Name\"]; assert b[\"excluded\"] is True and \"UTF-8\" in b[\"why\"], b; assert all(\"why\" not in x for k, x in e.items() if k != \"Bad�Name\"), e"'
 sel $'item\tdisk1\tmovies' $'dest\tdisk3'
 engm move-plan
-check "a ticked parent folder still plans the entry that is not valid UTF-8" 'grep -qa "Bad.Name" "$T/run/plan.tsv"'
+check "a ticked parent folder still plans the entry that is not valid UTF-8" 'grep -qaF -- "$badname" "$T/run/plan.tsv"'
 rm -f "$T/mnt/disk1/movies/$badname"
 echo b > "$T/mnt/disk1/$badname"
 check "browse.php keeps the usual reason for a name that is not valid UTF-8 where it was already excluded" 'browse disk1 "" | python3 -c "import json,sys; e={x[\"name\"]: x for x in json.load(sys.stdin)[\"entries\"]}; b=e[\"Bad\ufffdName\"]; assert b[\"excluded\"] is True and \"why\" not in b, b"'
