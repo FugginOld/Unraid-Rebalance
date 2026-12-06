@@ -303,6 +303,11 @@ write_move_script() {  # [out] plan.tsv -> moves.sh (or out): the planned moves 
 }
 
 ############################## DATA MOVE ##############################
+parent_blocked() {   # disk rel -> 0 when a path above rel on disk is a file or a link: rsync would fail on the file, or write through the link (both modes)
+  local p=$2
+  while [[ $p == */* ]]; do p=${p%/*}; [[ -L $MNT/$1/$p || ( -e $MNT/$1/$p && ! -d $MNT/$1/$p ) ]] && return 0; done
+  return 1
+}
 SEL_ITEMS=(); SEL_DESTS=(); declare -A FULL_SRC TICKED
 bad_rel() { [[ $1 == /* || $1 == */ || $1 == *//* || /$1/ == */./* || /$1/ == */../* ]]; }   # true for an absolute path or an empty, . or .. part
 read_selection() {   # $RUN/selection.tsv -> SEL_ITEMS ("disk<TAB>rel"), SEL_DESTS, FULL_SRC. The engine does not trust the file: any bad line is fatal
@@ -337,8 +342,8 @@ read_selection() {   # $RUN/selection.tsv -> SEL_ITEMS ("disk<TAB>rel"), SEL_DES
   (( ${#SEL_DESTS[@]} )) || die "Bad selection: no destination disk"
 }
 unit_conflict() {   # src dst rel -> 0 when moving rel would meet a file at the same path on dst, or a file where a folder is (or the reverse), or a file or link where dst needs a folder above rel
-  local s=$MNT/$1/$3 d=$MNT/$2/$3 t p=$3
-  while [[ $p == */* ]]; do p=${p%/*}; [[ -L $MNT/$2/$p || ( -e $MNT/$2/$p && ! -d $MNT/$2/$p ) ]] && return 0; done   # rsync would fail on a file there, or write through a link
+  local s=$MNT/$1/$3 d=$MNT/$2/$3 t p
+  parent_blocked "$2" "$3" && return 0
   [[ -e $d || -L $d ]] || return 1
   while IFS= read -r -d '' p; do
     t=${p%% *}; p=${p#* }; p=$d${p:+/$p}
@@ -578,6 +583,7 @@ while :; do
       (( sz > def + TOL[$r] )) && continue
       (( AVAIL[$r] - sz < MIN_FREE_KB )) && continue
       [[ -e $MNT/$r/$rel || -n ${PLANNED_AT["$r|$rel"]} ]] && continue
+      parent_blocked "$r" "$rel" && continue
       share_allows "$share" "$r" || continue
       (( def > rbest )) && { rbest=$def; recv=$r; }
     done
@@ -633,6 +639,7 @@ while IFS=$'\t' read -r idx sz src dst rel; do
   if   [[ ! -e $MNT/$src/$rel ]] && ! { $MOVE && [[ -L $MNT/$src/$rel ]]; }; then reason="source no longer exists"   # a broken link is still a link to move (Data Move only)
   elif $MOVE && unit_conflict "$src" "$dst" "$rel"; then reason="a file already exists at the same path on $dst"
   elif ! $MOVE && [[ -e $MNT/$dst/$rel ]]; then reason="already exists on $dst"
+  elif ! $MOVE && parent_blocked "$dst" "$rel"; then reason="a file or link is in the way above it on $dst"
   elif (( $(df_avail "$dst") - sz < MIN_FREE_KB )); then reason="not enough free space on $dst"
   else item_live_ok "$MNT/$src/$rel" reason
   fi

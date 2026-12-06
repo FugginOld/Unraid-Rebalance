@@ -144,6 +144,28 @@ check "the clashing destination file is kept" '[[ $(cat "$T/mnt/disk4/movies/Mov
 check "the source copy is kept" '[[ $(stat -c %s "$T/mnt/disk1/movies/Movie One (2020)/data.bin" 2>/dev/null) == 409600 ]]'
 check "the error says the source is still there, not a bare rsync exit 0" '[[ $(meta msg) == "Move failed (source still present - did a file appear on the destination?): "* && $(st last_msg) == "Error - check the job history: Move failed (source still present"* ]] && grep -q "$(printf "\tfail\tsource still present")" "$(arch)/history.tsv"'
 
+echo "== a file or a link where the destination needs a folder above the item (#9)"
+make_fixture
+echo y > "$T/mnt/disk4/movies"   # a file where the move needs the folder movies: disk4 would otherwise take Movie One
+bash "$ENGINE" plan; rc=$?
+check "a file at a parent path on the destination keeps the item off that disk" '[[ $rc == 0 ]] && ! grep -P "\tdisk4\tmovies/" "$T/run/plan.tsv"'
+rm "$T/mnt/disk4/movies"; mkdir -p "$T/outside"; ln -s "$T/outside" "$T/mnt/disk4/movies"   # a link there: rsync would write through it
+bash "$ENGINE" plan; rc=$?
+check "a link at a parent path on the destination keeps the item off that disk" '[[ $rc == 0 ]] && ! grep -P "\tdisk4\tmovies/" "$T/run/plan.tsv"'
+bash "$ENGINE" run
+check "nothing is written through a link at a parent path on the destination" '[[ -z $(ls -A "$T/outside") ]]'
+make_fixture extra
+mkdir -p "$T/lateparent2"
+cat > "$T/lateparent2/rsync" <<EOF
+#!/bin/bash
+# while the first move copies, a file appears where later moves need the folder movies on disk4
+[[ -e "$T/mnt/disk4/movies" ]] || echo late > "$T/mnt/disk4/movies"
+exec "$REAL_RSYNC" "\$@"
+EOF
+chmod +x "$T/lateparent2/rsync"
+PATH=$T/lateparent2:$PATH bash "$ENGINE" run; rc=$?
+check "a file that appears at a parent path is a live skip, not a failed rsync" '[[ $rc == 0 && $(st last_result) == error && $(meta skipped) == 3 && $(cat "$T/mnt/disk4/movies") == late && -d "$T/mnt/disk1/movies/Movie One (2020)" ]] && grep -q "SKIP.*Movie One" "$T/rb.log"'
+
 echo "== dry run on a balanced array"
 make_fixture; rm -rf "$T"/mnt/disk*/*               # empty disks: nothing is over target
 bash "$ENGINE" plan; rc=$?
