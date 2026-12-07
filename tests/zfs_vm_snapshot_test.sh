@@ -9,7 +9,7 @@
 #      "used" (which counts snapshot space) barely drops
 #   3. runs a dry run again: disk1 still looks over target, so the engine plans more moves off it
 #   4. destroys the snapshot: only then is the moved data's space freed on disk1
-# The checks pass when #13 reproduces. Once #13 is fixed, step 2 should leave disk1 out as a source.
+# The checks pass when #13 reproduces, and when the engine warns about disk1's snapshots before it moves anything.
 #
 # Usage (Ubuntu 24.04 VM):  sudo apt install -y zfsutils-linux rsync
 #                           sudo bash tests/zfs_vm_snapshot_test.sh [--keep]
@@ -75,6 +75,7 @@ settle
 moved=$(( $(meta done_kib) / 1024 )); u1=$(mib used disk1); freed=$(( u0 - u1 ))
 snap=$(zfs list -Hp -r -o usedbysnapshots disk1 | awk '{s+=$1} END {print int(s/1048576)}')
 echo "  moved off disk1: $moved MiB   disk1 used after: $u1 MiB (freed $freed MiB)   held by snapshots: $snap MiB"
+check "the run warns that disk1 has snapshots" 'grep -q "WARNING: disk1 has [0-9]* ZFS snapshot" "$W/hist/$(st last_id)/rebalance.log" && ! grep -q "WARNING: disk[23] has" "$W/hist/$(st last_id)/rebalance.log"'
 check "the run moved data off disk1" '[[ $rc == 0 && $(st last_result) == success ]] && (( moved > 100 ))'
 check "#13: moving it freed almost nothing on disk1 (< 10% of $moved MiB)" '(( freed * 10 < moved ))'
 check "#13: the moved data's space is now held by the snapshot" '(( snap * 10 >= moved * 9 ))'

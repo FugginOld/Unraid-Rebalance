@@ -49,6 +49,7 @@ EOF
   cat > "$T/bin/zfs" <<EOF
 #!/bin/bash
 # zfs list -Hp -o used,avail <pool>: bytes, child datasets included
+# zfs list -H -t snapshot -o name -r <pool>, zfs list -Hp -r -o usedbysnapshots <pool>: from \$T/zfs/<pool>.snap (its content = bytes held)
 # zfs list -H -o name <pool>/<share>: a share dataset exists once created (or put in \$T/zfs/child)
 # zfs create <pool>/<share>: made at \$T/mnt/<pool>/<share>, logged to \$T/zfs/create.log; fails with \$T/zfs/nocreate
 if [[ \$1 == create ]]; then
@@ -58,6 +59,8 @@ fi
 d=\${!#}
 if [[ \$d == */* ]]; then [[ -d "$T/zfs/child/\$d" ]] && { echo "\$d"; exit 0; }; echo "cannot open '\$d': dataset does not exist" >&2; exit 1; fi
 [[ -e "$T/zfs/\$d" && ! -e "$T/zfs.broken" ]] || exit 1
+if [[ " \$* " == *" snapshot "* ]]; then [[ -e "$T/zfs/\$d.snap" ]] && echo "\$d@auto"; exit 0; fi
+if [[ " \$* " == *" usedbysnapshots "* ]]; then cat "$T/zfs/\$d.snap" 2>/dev/null || echo 0; exit 0; fi
 size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "$T/mnt/\$d" | cut -f1)
 printf '%s\t%s\n' \$((used * 1024)) \$(((size - used) * 1024))
 EOF
@@ -797,6 +800,15 @@ bash "$ENGINE" plan >/dev/null 2>&1; rc=$?
 check "unreadable ZFS usage stops the plan"             '[[ $rc == 1 && $(st state) == error && $(st msg) == "Cannot read ZFS usage of disk1" ]]'
 check "status.php leaves out a disk it cannot size"     'php "$STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); assert [x[\"name\"] for x in d[\"disks\"]] == [\"disk2\",\"disk4\"]"'
 rm -f "$T/zfs.broken"
+
+echo "== a ZFS disk with snapshots is warned about (#13)"
+make_fixture; touch "$T/zfs/disk1" "$T/zfs/disk3"
+bash "$ENGINE" plan >/dev/null 2>&1
+check "no snapshot warning when the ZFS disks have none" '[[ $(st state) == planned ]] && ! grep -q "ZFS snapshot" "$T/rb.log"'
+echo 1048576 > "$T/zfs/disk1.snap"
+bash "$ENGINE" plan >/dev/null 2>&1
+check "a ZFS disk with snapshots is warned about, with what they hold" '[[ $(st state) == planned ]] && grep -q "WARNING: disk1 has 1 ZFS snapshot(s), holding 1.0 MiB now" "$T/rb.log" && ! grep -q "WARNING: disk[234]" "$T/rb.log"'
+check "the warning does not change the plan" '[[ -s $T/run/plan.tsv ]]'
 
 echo
 if (( FAILS )); then echo "$FAILS check(s) failed"; echo "--- engine log:"; cat "$T/rb.log"; exit 1; fi

@@ -300,6 +300,18 @@ build_candidates() {  # disk -> "sizeKiB<TAB>path" NUL records, largest first
   done | sort -z -t$'\t' -k1,1nr > "$RUN/cand.$d"
 }
 
+snapshot_warn() {  # a ZFS disk with snapshots: files moved off it keep using their space until the snapshots are destroyed (#13)
+  local d fs src n kib
+  for d in "${DISKS[@]}"; do
+    read -r fs src < <(df --output=fstype,source "$MNT/$d" 2>/dev/null | tail -1)
+    [[ $fs == zfs ]] || continue
+    n=$(zfs list -H -t snapshot -o name -r "$src" 2>/dev/null | grep -c .)
+    (( n )) || continue
+    kib=$(zfs list -Hp -r -o usedbysnapshots "$src" 2>/dev/null | awk '{s+=$1} END {print int(s/1024)}')
+    log "WARNING: $d has $n ZFS snapshot(s), holding $(human "${kib:-0}") now. Files moved off $d keep using their space there until those snapshots are destroyed, so $d can still look full after the run and the next run would move more off it"
+  done
+}
+
 ############################## MOVE ##############################
 progress_reader() {  # rsync --info=progress2 emits CR-separated updates
   local line last=-10
@@ -587,6 +599,7 @@ GLOBAL_EXC=$(cfg_val shareUserExclude "$SHARE_CFG_DIR/share.cfg")
 
 read_disks
 (( ${#DISKS[@]} >= 2 )) || die "Need at least two array disks to rebalance"
+snapshot_warn
 for d in "${DISKS[@]}"; do printf '%s\t%s\t%s\n' "$d" "${SIZE[$d]}" "${USED[$d]}"; done > "$RUN/start.tsv"
 
 tot_size=0; tot_used=0
