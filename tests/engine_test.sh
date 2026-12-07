@@ -49,7 +49,15 @@ EOF
   cat > "$T/bin/zfs" <<EOF
 #!/bin/bash
 # zfs list -Hp -o used,avail <pool>: bytes, child datasets included
-d=\${!#}; [[ -e "$T/zfs/\$d" && ! -e "$T/zfs.broken" ]] || exit 1
+# zfs list -H -o name <pool>/<share>: a share dataset exists once created (or put in \$T/zfs/child)
+# zfs create <pool>/<share>: made at \$T/mnt/<pool>/<share>, logged to \$T/zfs/create.log; fails with \$T/zfs/nocreate
+if [[ \$1 == create ]]; then
+  echo "\$2" >> "$T/zfs/create.log"; [[ -e "$T/zfs/nocreate" ]] && { echo "cannot create '\$2': permission denied" >&2; exit 1; }
+  mkdir -p "$T/zfs/child/\$2" "$T/mnt/\$2"; exit 0
+fi
+d=\${!#}
+if [[ \$d == */* ]]; then [[ -d "$T/zfs/child/\$d" ]] && { echo "\$d"; exit 0; }; echo "cannot open '\$d': dataset does not exist" >&2; exit 1; fi
+[[ -e "$T/zfs/\$d" && ! -e "$T/zfs.broken" ]] || exit 1
 size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "$T/mnt/\$d" | cut -f1)
 printf '%s\t%s\n' \$((used * 1024)) \$(((size - used) * 1024))
 EOF
@@ -72,6 +80,8 @@ EOF
   printf 'shareInclude=""\r\nshareExclude="disk4"\r\n' > "$T/cfg/shares/tv.cfg"
   printf 'TOLERANCE_PCT="5"\nMIN_FREE_GB="0"\nSKIP_RECENT_MIN="15"\nNOTIFY="false"\r\n' > "$T/rb.cfg"
 }
+
+zfs_disks() { local d; for d in "$@"; do touch "$T/zfs/$d"; done; }   # each named fake disk becomes the root dataset of a ZFS pool of the same name
 
 export RB_MNT=$T/mnt RB_RUN=$T/run RB_LOG=$T/rb.log RB_HIST=$T/hist RB_VAR_INI=$T/var.ini RB_SHARE_CFG=$T/cfg RB_CFG=$T/rb.cfg RB_NOTIFY_BIN=$T/bin/notify
 export PATH=$T/bin:$PATH
@@ -167,6 +177,61 @@ EOF
 chmod +x "$T/lateparent2/rsync"
 PATH=$T/lateparent2:$PATH bash "$ENGINE" run; rc=$?
 check "a file that appears at a parent path is a live skip, not a failed rsync" '[[ $rc == 0 && $(st last_result) == error && $(meta skipped) == 3 && $(cat "$T/mnt/disk4/movies") == late && -d "$T/mnt/disk1/movies/Movie One (2020)" ]] && grep -q "SKIP.*Movie One" "$T/rb.log"'
+
+echo "== a share missing on a ZFS receiving disk is created as a dataset (#14)"
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+bash "$ENGINE" plan; rc=$?
+# disk4 has no movies share: the planned move needs a new movies dataset there
+check "ZFS dry run plans Movie One onto disk4" '[[ $rc == 0 && $(st plan_count) == 1 ]] && grep -qP "^1\t\d+\tdisk1\tdisk4\tmovies/Movie One \(2020\)$" "$T/run/plan.tsv"'
+check "dry run says which share dataset the run creates" 'grep -q "PLAN  share movies has no dataset on disk4 - the run creates disk4/movies" "$T/rb.log"'
+check "dry run creates no dataset" '[[ ! -e $T/zfs/create.log && ! -e $T/mnt/disk4/movies ]]'
+check "move script creates the dataset before the first move into it" \
+  '[[ $(grep -E "^(zfs|rsync) " "$T/run/moves.sh" | head -1) == "zfs create disk4/movies" && $(grep -c "^zfs create" "$T/run/moves.sh") == 1 ]]'
+bash "$ENGINE" run; rc=$?
+check "ZFS run moves the item" '[[ $rc == 0 && $(st last_result) == success && $(meta done_count) == 1 && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]]'
+check "the run created disk4/movies as a dataset, once" '[[ $(cat "$T/zfs/create.log" 2>/dev/null) == disk4/movies ]] && grep -q "Created ZFS dataset disk4/movies for share movies on disk4" "$T/rb.log"'
+
+make_fixture; zfs_disks disk1 disk2 disk3 disk4; mkdir -p "$T/zfs/child/disk4/movies"   # the dataset exists but is not mounted
+bash "$ENGINE" run; rc=$?
+check "an unmounted share dataset on the receiver: move skipped, nothing written" \
+  '[[ $rc == 0 && $(meta skipped) == 1 && ! -e $T/mnt/disk4/movies ]] && grep -q "	skip	dataset disk4/movies exists but is not mounted	" "$(arch)/history.tsv"'
+make_fixture extra; zfs_disks disk1 disk2 disk3 disk4; touch "$T/zfs/nocreate"   # extra: several movies items head for disk4
+echo 2600 > "$T/sizes/disk1"   # room for the extra items: a pool's free space is never negative
+bash "$ENGINE" run; rc=$?
+check "a dataset that cannot be created: error logged, move skipped, nothing written" \
+  '[[ $rc == 0 && $(meta skipped) -ge 1 && ! -e $T/mnt/disk4/movies ]] && grep -q "ERROR: could not create ZFS dataset disk4/movies for share movies on disk4: cannot create" "$T/rb.log" && grep -q "	skip	could not create dataset disk4/movies	" "$(arch)/history.tsv"'
+check "a failed create is tried once, later moves into it skip" \
+  '[[ $(grep -c . "$T/zfs/create.log") == 1 && $(grep -c "	skip	could not create dataset disk4/movies	" "$(arch)/history.tsv") == $(cut -f6 "$(arch)/history.tsv" | grep -cx disk4) ]]'
+make_fixture; bash "$ENGINE" plan
+check "a non-ZFS receiver gets no zfs create" '[[ $(st plan_count) == 1 ]] && ! grep -q "zfs create" "$T/run/moves.sh" && ! grep -q "no dataset" "$T/rb.log"'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+sel $'item\tdisk1\tmovies/Movie One (2020)' $'dest\tdisk4'
+engm move-plan; rc=$?
+check "Data Move dry run says which share dataset the run creates" '[[ $rc == 0 ]] && grep -q "PLAN  share movies has no dataset on disk4 - the run creates disk4/movies" "$T/rb.log" && [[ ! -e $T/zfs/create.log ]]'
+engm move-run; rc=$?
+check "Data Move creates the share dataset on a ZFS destination" '[[ $rc == 0 && $(st last_result) == success && $(cat "$T/zfs/create.log" 2>/dev/null) == disk4/movies && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]]'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+echo r > "$T/mnt/disk1/root.bin"; touch -d '2 hours ago' "$T/mnt/disk1/root.bin"   # a file at the disk root, in no share
+sel $'item\tdisk1\troot.bin' $'dest\tdisk4'
+engm move-run; rc=$?
+check "a file at the disk root is never taken for a share: no dataset created" '[[ ! -e $T/zfs/create.log && ! -d $T/mnt/disk4/root.bin ]] && ! grep -q "no dataset" "$T/rb.log"'
+
+echo "== an item that is its own filesystem (a ZFS child dataset) is left out"
+make_fixture
+if mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)" 2>/dev/null; then   # needs root with mount rights (docker --privileged)
+  dd if=/dev/urandom of="$T/mnt/disk1/movies/Movie One (2020)/data.bin" bs=4k count=100 status=none
+  find "$T/mnt/disk1/movies/Movie One (2020)" -exec touch -h -d '2 hours ago' {} +
+  bash "$ENGINE" plan; rc=$?
+  check "a mount point at item depth is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "PLAN-SKIP.*Movie One (2020)  (ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)"
+  make_fixture; mkdir -p "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  bash "$ENGINE" plan; rc=$?
+  check "an item holding a mount point is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "(ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)/extras"
+else
+  echo "  skip  mount-point checks (no mount rights here; run the suite in docker --privileged)"
+fi
 
 echo "== dry run on a balanced array"
 make_fixture; rm -rf "$T"/mnt/disk*/*               # empty disks: nothing is over target
