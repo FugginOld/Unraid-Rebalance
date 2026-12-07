@@ -300,16 +300,43 @@ build_candidates() {  # disk -> "sizeKiB<TAB>path" NUL records, largest first
   done | sort -z -t$'\t' -k1,1nr > "$RUN/cand.$d"
 }
 
-snapshot_warn() {  # a ZFS disk with snapshots: files moved off it keep using their space until the snapshots are destroyed (#13)
-  local d fs src n kib
+declare -A DSET=() SNAPDS=()   # "<disk>|<dataset path below the disk, "" = root>": every ZFS dataset / the ones with snapshots (name to show)
+snapshot_warn() {  # a ZFS dataset with snapshots (on Unraid each share is one): files moved out of it keep using their space until the snapshots are destroyed (#13)
+  local d fs src ds n kib name rel line snapped; local -a lines
   for d in "${DISKS[@]}"; do
     read -r fs src < <(df --output=fstype,source "$MNT/$d" 2>/dev/null | tail -1)
     [[ $fs == zfs ]] || continue
-    n=$(zfs list -H -t snapshot -o name -r "$src" 2>/dev/null | grep -c .)
-    (( n )) || continue
-    kib=$(zfs list -Hp -r -o usedbysnapshots "$src" 2>/dev/null | awk '{s+=$1} END {print int(s/1024)}')
-    log "WARNING: $d has $n ZFS snapshot(s), holding $(human "${kib:-0}") now. Files moved off $d keep using their space there until those snapshots are destroyed, so $d can still look full after the run and the next run would move more off it"
+    # dataset <tab> snapshot count <tab> KiB its snapshots hold, for each of the disk's datasets
+    mapfile -t lines < <(awk -F'\t' 'FILENAME == ARGV[1] {sub(/@.*/, "", $1); n[$1]++; next} {print $1 "\t" n[$1] + 0 "\t" int($2 / 1024)}' \
+      <(zfs list -H -t snapshot -o name -r "$src" 2>/dev/null) <(zfs list -Hp -r -t filesystem -o name,usedbysnapshots "$src" 2>/dev/null))
+    snapped=$(printf '%s\n' "${lines[@]}" | awk -F'\t' '$2 > 0' | grep -c .)
+    for line in "${lines[@]}"; do
+      IFS=$'\t' read -r ds n kib <<< "$line"
+      rel=""; name=$d; [[ $ds == "$src" ]] || { rel=${ds#"$src"/}; name=$d/$rel; }
+      DSET["$d|$rel"]=1
+      (( n )) || continue
+      SNAPDS["$d|$rel"]=$name
+      # a recursive snapshot also snapshots the root dataset, which holds no share data: warn about it only when nothing else has snapshots
+      [[ -z $rel ]] && (( snapped > 1 )) && continue
+      log "WARNING: $name has $n ZFS snapshot(s), holding $(human "${kib:-0}") now. Files moved out of it keep using their space on $d until those snapshots are destroyed, so $d can still look full after the run and the next run would move more off it"
+    done
   done
+}
+
+snapshot_note() {  # the plan summary's note: the datasets with snapshots that planned moves take files out of (#13). Sets SNAP_NOTE
+  local n sz src recv rel r list; local -A hit=(); local -a names=()
+  SNAP_NOTE=""
+  (( ${#SNAPDS[@]} )) || return 0
+  while IFS=$'\t' read -r n sz src recv rel; do
+    r=${rel%/*}; [[ $r == "$rel" ]] && r=""
+    while [[ -n $r && -z ${DSET["$src|$r"]} ]]; do [[ $r == */* ]] && r=${r%/*} || r=""; done   # the dataset the item is in
+    [[ -n ${SNAPDS["$src|$r"]} && -z ${hit["$src|$r"]} ]] && { hit["$src|$r"]=1; names+=("${SNAPDS["$src|$r"]}"); }
+  done < "$RUN/plan.tsv"
+  (( ${#names[@]} )) || return 0
+  list=$(IFS=,; echo "${names[*]:0:3}"); list=${list//,/, }
+  (( ${#names[@]} > 3 )) && list+=" and $(( ${#names[@]} - 3 )) more"
+  if (( ${#names[@]} == 1 )); then SNAP_NOTE="; $list has ZFS snapshots"; else SNAP_NOTE="; $list have ZFS snapshots"; fi
+  SNAP_NOTE+=" - moved files keep using space there until the snapshots are deleted"
 }
 
 ############################## MOVE ##############################
@@ -506,7 +533,8 @@ plan_move() {   # Data Move planner: the ticked items onto the ticked disks. Wri
   st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
   report "PROJECTED AFTER"
   left=""; (( plan_left )) && left="; $plan_left left behind (hidden or odd names, outside a share or in an excluded share)"
-  summary="$plan_count move(s), $(human "$plan_kib") planned; $plan_skipped item(s) left out (in-progress, hardlinked or excluded share)$left"
+  snapshot_note
+  summary="$plan_count move(s), $(human "$plan_kib") planned; $plan_skipped item(s) left out (in-progress, hardlinked or excluded share)$left$SNAP_NOTE"
   log "Plan: $summary"
   if (( bad )); then   # D5: nothing moves while any ticked item cannot be placed
     write_move_script   # the move script shows what would have moved
@@ -669,7 +697,8 @@ done
 rm -f "$RUN"/cand.*
 st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
 report "PROJECTED AFTER"
-summary="$plan_count move(s), $(human "$plan_kib") planned; $plan_skipped item(s) left out (in-progress or hardlinked)"
+snapshot_note
+summary="$plan_count move(s), $(human "$plan_kib") planned; $plan_skipped item(s) left out (in-progress or hardlinked)$SNAP_NOTE"
 log "Plan: $summary"
 
 if (( plan_count == 0 )); then   # EXHAUSTED = a disk was over tolerance but had nothing eligible

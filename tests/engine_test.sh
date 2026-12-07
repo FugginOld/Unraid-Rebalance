@@ -49,7 +49,7 @@ EOF
   cat > "$T/bin/zfs" <<EOF
 #!/bin/bash
 # zfs list -Hp -o used,avail <pool>: bytes, child datasets included
-# zfs list -H -t snapshot -o name -r <pool>, zfs list -Hp -r -o usedbysnapshots <pool>: from \$T/zfs/<pool>.snap (its content = bytes held)
+# zfs list -H -t snapshot -o name -r <pool>, zfs list -Hp -r -t filesystem -o name,usedbysnapshots <pool>: from \$T/zfs/<pool>.snap, lines of "<dataset><tab><bytes its snapshots hold><tab><snapshot count>" (no file: only the root dataset, no snapshots)
 # zfs list -H -o name <pool>/<share>: a share dataset exists once created (or put in \$T/zfs/child)
 # zfs create <pool>/<share>: made at \$T/mnt/<pool>/<share>, logged to \$T/zfs/create.log; fails with \$T/zfs/nocreate
 if [[ \$1 == create ]]; then
@@ -59,8 +59,8 @@ fi
 d=\${!#}
 if [[ \$d == */* ]]; then [[ -d "$T/zfs/child/\$d" ]] && { echo "\$d"; exit 0; }; echo "cannot open '\$d': dataset does not exist" >&2; exit 1; fi
 [[ -e "$T/zfs/\$d" && ! -e "$T/zfs.broken" ]] || exit 1
-if [[ " \$* " == *" snapshot "* ]]; then [[ -e "$T/zfs/\$d.snap" ]] && echo "\$d@auto"; exit 0; fi
-if [[ " \$* " == *" usedbysnapshots "* ]]; then cat "$T/zfs/\$d.snap" 2>/dev/null || echo 0; exit 0; fi
+if [[ " \$* " == *" snapshot "* ]]; then [[ -e "$T/zfs/\$d.snap" ]] && awk -F'\t' '{for (i = 1; i <= \$3; i++) print \$1 "@auto" i}' "$T/zfs/\$d.snap"; exit 0; fi
+if [[ \$* == *usedbysnapshots* ]]; then if [[ -e "$T/zfs/\$d.snap" ]]; then cut -f1,2 "$T/zfs/\$d.snap"; else printf '%s\t0\n' "\$d"; fi; exit 0; fi
 size=\$(cat "$T/sizes/\$d"); used=\$(du -sk "$T/mnt/\$d" | cut -f1)
 printf '%s\t%s\n' \$((used * 1024)) \$(((size - used) * 1024))
 EOF
@@ -801,14 +801,23 @@ check "unreadable ZFS usage stops the plan"             '[[ $rc == 1 && $(st sta
 check "status.php leaves out a disk it cannot size"     'php "$STATUS" | python3 -c "import json,sys; d=json.load(sys.stdin); assert [x[\"name\"] for x in d[\"disks\"]] == [\"disk2\",\"disk4\"]"'
 rm -f "$T/zfs.broken"
 
-echo "== a ZFS disk with snapshots is warned about (#13)"
+echo "== a ZFS share with snapshots is warned about (#13)"
 make_fixture; touch "$T/zfs/disk1" "$T/zfs/disk3"
 bash "$ENGINE" plan >/dev/null 2>&1
-check "no snapshot warning when the ZFS disks have none" '[[ $(st state) == planned ]] && ! grep -q "ZFS snapshot" "$T/rb.log"'
-echo 1048576 > "$T/zfs/disk1.snap"
+check "no snapshot warning when the ZFS disks have none" '[[ $(st state) == planned ]] && ! grep -q "ZFS snapshot" "$T/rb.log" && [[ $(st msg) != *snapshots* ]]'
+cp "$T/run/plan.tsv" "$T/plan.nosnap"
+# the plan moves one item, out of disk1's movies share
+printf 'disk1\t0\t1\ndisk1/movies\t1048576\t1\ndisk1/tv\t0\t0\n' > "$T/zfs/disk1.snap"   # a recursive snapshot: the root dataset too
 bash "$ENGINE" plan >/dev/null 2>&1
-check "a ZFS disk with snapshots is warned about, with what they hold" '[[ $(st state) == planned ]] && grep -q "WARNING: disk1 has 1 ZFS snapshot(s), holding 1.0 MiB now" "$T/rb.log" && ! grep -q "WARNING: disk[234]" "$T/rb.log"'
-check "the warning does not change the plan" '[[ -s $T/run/plan.tsv ]]'
+check "a ZFS share with snapshots is warned about, with what they hold" '[[ $(st state) == planned ]] && grep -q "WARNING: disk1/movies has 1 ZFS snapshot(s), holding 1.0 MiB now" "$T/rb.log" && ! grep -q "WARNING: disk1 has" "$T/rb.log" && ! grep -q "WARNING: disk[234]" "$T/rb.log"'
+check "the warning does not change the plan" 'cmp -s "$T/run/plan.tsv" "$T/plan.nosnap"'
+check "the dry-run summary names a snapshotted share the plan moves out of" '[[ $(st msg) == *"; disk1/movies has ZFS snapshots - moved files keep using space there until the snapshots are deleted" ]]'
+printf 'disk1\t0\t0\ndisk1/movies\t0\t0\ndisk1/tv\t2097152\t2\n' > "$T/zfs/disk1.snap"
+bash "$ENGINE" plan >/dev/null 2>&1
+check "a snapshotted share the plan moves nothing out of is warned about in the log only" 'grep -q "WARNING: disk1/tv has 2 ZFS snapshot(s), holding 2.0 MiB now" "$T/rb.log" && [[ $(st state) == planned && $(st msg) != *snapshots* ]]'
+printf 'disk1\t0\t1\ndisk1/tv\t0\t0\n' > "$T/zfs/disk1.snap"   # movies is a plain folder in the root dataset
+bash "$ENGINE" plan >/dev/null 2>&1
+check "a move out of a plain folder in a snapshotted root dataset names the disk" 'grep -q "WARNING: disk1 has 1 ZFS snapshot(s)" "$T/rb.log" && [[ $(st msg) == *"; disk1 has ZFS snapshots - moved files keep"* ]]'
 
 echo
 if (( FAILS )); then echo "$FAILS check(s) failed"; echo "--- engine log:"; cat "$T/rb.log"; exit 1; fi
