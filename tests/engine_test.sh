@@ -210,6 +210,11 @@ engm move-plan; rc=$?
 check "Data Move dry run says which share dataset the run creates" '[[ $rc == 0 ]] && grep -q "PLAN  share movies has no dataset on disk4 - the run creates disk4/movies" "$T/rb.log" && [[ ! -e $T/zfs/create.log ]]'
 engm move-run; rc=$?
 check "Data Move creates the share dataset on a ZFS destination" '[[ $rc == 0 && $(st last_result) == success && $(cat "$T/zfs/create.log" 2>/dev/null) == disk4/movies && -f "$T/mnt/disk4/movies/Movie One (2020)/data.bin" ]]'
+make_fixture; zfs_disks disk1 disk2 disk3 disk4
+echo r > "$T/mnt/disk1/root.bin"; touch -d '2 hours ago' "$T/mnt/disk1/root.bin"   # a file at the disk root, in no share
+sel $'item\tdisk1\troot.bin' $'dest\tdisk4'
+engm move-run; rc=$?
+check "a file at the disk root is never taken for a share: no dataset created" '[[ ! -e $T/zfs/create.log && ! -d $T/mnt/disk4/root.bin ]] && ! grep -q "no dataset" "$T/rb.log"'
 
 echo "== an item that is its own filesystem (a ZFS child dataset) is left out"
 make_fixture

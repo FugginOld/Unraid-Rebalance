@@ -251,28 +251,29 @@ zfs_dataset() {  # path -> the ZFS dataset mounted there; nothing when the path 
   read -r fs src < <(df --output=fstype,source "$1" 2>/dev/null | tail -1)
   [[ $fs == zfs ]] && echo "$src"
 }
-new_share_dataset() {  # disk share -> prints the dataset to create; nothing when the share is there already or the disk is not ZFS
-  local ds; [[ -e $MNT/$1/$2 || -L $MNT/$1/$2 ]] && return
-  ds=$(zfs_dataset "$MNT/$1"); [[ -n $ds ]] && echo "$ds/$2"
+new_share_dataset() {  # disk rel -> prints the share dataset a move of rel needs; nothing when the share is there already, the disk is not ZFS, or rel is not inside a share
+  local ds share=${2%%/*}; [[ $2 == */* ]] || return 0
+  [[ -e $MNT/$1/$share || -L $MNT/$1/$share ]] && return
+  ds=$(zfs_dataset "$MNT/$1"); [[ -n $ds ]] && echo "$ds/$share"
 }
 declare -A NEWDS SD_FAILED   # NEWDS: datasets the plan has announced; SD_FAILED: dataset -> why it could not be created, so later moves into it skip without retrying
-plan_note_dataset() {  # disk share -> logs, once per dataset, that the run will create it
+plan_note_dataset() {  # disk rel -> logs, once per dataset, that the run will create it
   local nd; nd=$(new_share_dataset "$1" "$2")
-  [[ -n $nd && -z ${NEWDS[$nd]} ]] && { NEWDS[$nd]=1; log "PLAN  share $2 has no dataset on $1 - the run creates $nd"; }
+  [[ -n $nd && -z ${NEWDS[$nd]} ]] && { NEWDS[$nd]=1; log "PLAN  share ${2%%/*} has no dataset on $1 - the run creates $nd"; }
   return 0
 }
-ensure_share_dataset() {  # disk share -> 1 with SD_WHY set when the move must not go ahead
-  local nd err; SD_WHY=""
+ensure_share_dataset() {  # disk rel -> 1 with SD_WHY set when the move must not go ahead
+  local nd err share=${2%%/*}; SD_WHY=""
   nd=$(new_share_dataset "$1" "$2"); [[ -n $nd ]] || return 0
   [[ -n ${SD_FAILED[$nd]} ]] && { SD_WHY=${SD_FAILED[$nd]}; return 1; }
   if zfs list -H -o name "$nd" >/dev/null 2>&1; then SD_WHY="dataset $nd exists but is not mounted"; return 1; fi
   if ! err=$(zfs create "$nd" 2>&1); then
     SD_WHY="could not create dataset $nd"; SD_FAILED[$nd]=$SD_WHY
-    log "ERROR: could not create ZFS dataset $nd for share $2 on $1: ${err//$'\n'/ } - moves into it are skipped"
+    log "ERROR: could not create ZFS dataset $nd for share $share on $1: ${err//$'\n'/ } - moves into it are skipped"
     return 1
   fi
-  [[ -d $MNT/$1/$2 ]] || { SD_WHY="created dataset $nd but it is not mounted at $MNT/$1/$2"; return 1; }
-  log "Created ZFS dataset $nd for share $2 on $1"
+  [[ -d $MNT/$1/$share ]] || { SD_WHY="created dataset $nd but it is not mounted at $MNT/$1/$share"; return 1; }
+  log "Created ZFS dataset $nd for share $share on $1"
 }
 
 report() {
@@ -334,7 +335,7 @@ write_move_script() {  # [out] plan.tsv -> moves.sh (or out): the planned moves 
       '# verification and empty-folder cleanup.' \
       'echo "Review only - start the rebalance from the dashboard"; exit 1'
     while IFS=$'\t' read -r idx sz src dst rel; do
-      nd=$(new_share_dataset "$dst" "${rel%%/*}")
+      nd=$(new_share_dataset "$dst" "$rel")
       if [[ -n $nd && -z ${made[$nd]} ]]; then
         made[$nd]=1; LC_ALL=${QUOTE_LC:-C} printf -v line '%q ' zfs create "$nd"
         printf '\n# share %s has no dataset on %s yet\n%s\n' "${rel%%/*}" "$dst" "${line% }"
@@ -486,7 +487,7 @@ plan_move() {   # Data Move planner: the ticked items onto the ticked disks. Wri
     printf '%s\t%s\t%s\t%s\t%s\n' "$plan_count" "$sz" "$d" "$recv" "$rel" >> "$RUN/plan.tsv"
     (( USED[$d] -= sz, AVAIL[$d] += sz, USED[$recv] += sz, AVAIL[$recv] -= sz ))
     log "PLAN $plan_count  $(human "$sz")  $path  ->  $recv"
-    plan_note_dataset "$recv" "$share"
+    plan_note_dataset "$recv" "$rel"
     st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
   done < "$RUN/cand.units"
   rm -f "$RUN"/cand.*
@@ -646,7 +647,7 @@ while :; do
     PLANNED_AT["$recv|$rel"]=1
     (( USED[$donor] -= sz, AVAIL[$donor] += sz, USED[$recv] += sz, AVAIL[$recv] -= sz ))
     log "PLAN $plan_count  $(human "$sz")  $MNT/$donor/$rel  ->  $recv"
-    plan_note_dataset "$recv" "$share"
+    plan_note_dataset "$recv" "$rel"
     st_set plan_count "$plan_count" plan_kib "$plan_kib" plan_skipped "$plan_skipped"
     picked=1; break
   done < "$RUN/cand.$donor"
@@ -690,7 +691,7 @@ while IFS=$'\t' read -r idx sz src dst rel; do
   elif ! $MOVE && parent_blocked "$dst" "$rel"; then reason="a file or link is in the way above it on $dst"
   elif (( $(df_avail "$dst") - sz < MIN_FREE_KB )); then reason="not enough free space on $dst"
   elif item_live_ok "$MNT/$src/$rel" reason; then
-    ensure_share_dataset "$dst" "${rel%%/*}" || reason=$SD_WHY   # last: a dataset is created only for a move that goes ahead (#14)
+    ensure_share_dataset "$dst" "$rel" || reason=$SD_WHY   # last: a dataset is created only for a move that goes ahead (#14)
   fi
   if [[ -n $reason ]]; then
     log "SKIP  $(human "$sz")  $MNT/$src/$rel  ($reason)"
