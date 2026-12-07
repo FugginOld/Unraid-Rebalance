@@ -39,7 +39,7 @@ meta() { sed -n "s/^$1=//p" "$W/hist/$(st last_id)/meta" 2>/dev/null; }   # a fi
 cleanup() {
   (( KEEP )) && { echo "kept: pools disk1..disk5 under $ROOT (zpool destroy diskN; rm -rf $IMG $W)"; return; }
   for d in disk1 disk2 disk3 disk4 disk5; do zpool destroy -f "$d" 2>/dev/null; done
-  rm -rf "$IMG" "$W"; rmdir "$ROOT" 2>/dev/null
+  rm -rf "$IMG" "$W"; rmdir "$ROOT"/disk[0-9]* "$ROOT" 2>/dev/null   # zpool destroy leaves the empty mount folders
 }
 trap cleanup EXIT
 
