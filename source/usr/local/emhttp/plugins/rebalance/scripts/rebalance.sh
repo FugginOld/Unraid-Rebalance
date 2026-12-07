@@ -196,6 +196,9 @@ item_external_links() {
   done < <(find "$1" -type f -links +1 -printf '%i %n\n' 2>/dev/null | sort | uniq -c)
   return 1
 }
+item_crosses_mount() {  # the item is, or holds, a separate filesystem (e.g. its own ZFS dataset): rsync would empty it, but its folder cannot be removed
+  [[ $( { stat -c %d -- "${1%/*}"; find "$1" -type d -printf '%D\n'; } 2>/dev/null | sort -u | wc -l) -gt 1 ]]
+}
 item_recent() {
   (( SKIP_RECENT_MIN <= 0 )) && return 1
   [[ -n $(find "$1" -newermt "-$SKIP_RECENT_MIN minutes" -print -quit 2>/dev/null) ]]
@@ -210,6 +213,7 @@ item_static_ok() {   # checks that are stable enough to apply while planning
   local -n _r1=$2
   if item_pattern "$1"; then _r1="in-progress file"; return 1; fi
   if $SKIP_HARDLINKED && item_external_links "$1"; then _r1="external hardlink"; return 1; fi
+  if item_crosses_mount "$1"; then _r1="ZFS dataset or mount point"; return 1; fi
   return 0
 }
 item_live_ok() {     # checks that must be made right before the move

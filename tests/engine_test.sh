@@ -168,6 +168,23 @@ chmod +x "$T/lateparent2/rsync"
 PATH=$T/lateparent2:$PATH bash "$ENGINE" run; rc=$?
 check "a file that appears at a parent path is a live skip, not a failed rsync" '[[ $rc == 0 && $(st last_result) == error && $(meta skipped) == 3 && $(cat "$T/mnt/disk4/movies") == late && -d "$T/mnt/disk1/movies/Movie One (2020)" ]] && grep -q "SKIP.*Movie One" "$T/rb.log"'
 
+echo "== an item that is its own filesystem (a ZFS child dataset) is left out"
+make_fixture
+if mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)" 2>/dev/null; then   # needs root with mount rights (docker --privileged)
+  dd if=/dev/urandom of="$T/mnt/disk1/movies/Movie One (2020)/data.bin" bs=4k count=100 status=none
+  find "$T/mnt/disk1/movies/Movie One (2020)" -exec touch -h -d '2 hours ago' {} +
+  bash "$ENGINE" plan; rc=$?
+  check "a mount point at item depth is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "PLAN-SKIP.*Movie One (2020)  (ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)"
+  make_fixture; mkdir -p "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  mount -t tmpfs rbtest "$T/mnt/disk1/movies/Movie One (2020)/extras"
+  bash "$ENGINE" plan; rc=$?
+  check "an item holding a mount point is never planned" '[[ $rc == 0 ]] && ! grep -q "Movie One" "$T/run/plan.tsv" && grep -q "(ZFS dataset or mount point)" "$T/rb.log"'
+  umount "$T/mnt/disk1/movies/Movie One (2020)/extras"
+else
+  echo "  skip  mount-point checks (no mount rights here; run the suite in docker --privileged)"
+fi
+
 echo "== dry run on a balanced array"
 make_fixture; rm -rf "$T"/mnt/disk*/*               # empty disks: nothing is over target
 bash "$ENGINE" plan; rc=$?
