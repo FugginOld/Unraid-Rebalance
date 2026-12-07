@@ -58,8 +58,9 @@ for d in disk1 disk2 disk3 disk4 disk5; do
     dd if=/dev/urandom of="$ROOT/$d/$share/$d Movie $i/movie.mkv" bs=1M count=32 status=none
   done
 done
-zfs create disk1/movies/NestedDS   # an item that is its own dataset: must be left out, never moved
-dd if=/dev/urandom of="$ROOT/disk1/movies/NestedDS/data.bin" bs=1M count=8 status=none
+zfs create disk1/movies/NestedDS   # an item that is its own dataset: must be left out, never moved. The largest item on disk1,
+# so the planner (largest first) always reaches it before disk1 is back at target
+dd if=/dev/urandom of="$ROOT/disk1/movies/NestedDS/data.bin" bs=1M count=40 status=none
 find "$ROOT" -exec touch -h -d '2 hours ago' {} +
 sync; zpool sync
 
