@@ -302,22 +302,21 @@ build_candidates() {  # disk -> "sizeKiB<TAB>path" NUL records, largest first
 
 declare -A DSET=() SNAPDS=()   # "<disk>|<dataset path below the disk, "" = root>": every ZFS dataset / the ones with snapshots (name to show)
 snapshot_warn() {  # a ZFS dataset with snapshots (on Unraid each share is one): files moved out of it keep using their space until the snapshots are destroyed (#13)
-  local d fs src ds n kib name rel line snapped; local -a lines
+  local d fs src ds n kib name rel line dir plain; local -a lines
   for d in "${DISKS[@]}"; do
     read -r fs src < <(df --output=fstype,source "$MNT/$d" 2>/dev/null | tail -1)
     [[ $fs == zfs ]] || continue
     # dataset <tab> snapshot count <tab> KiB its snapshots hold, for each of the disk's datasets
     mapfile -t lines < <(awk -F'\t' 'FILENAME == ARGV[1] {sub(/@.*/, "", $1); n[$1]++; next} {print $1 "\t" n[$1] + 0 "\t" int($2 / 1024)}' \
       <(zfs list -H -t snapshot -o name -r "$src" 2>/dev/null) <(zfs list -Hp -r -t filesystem -o name,usedbysnapshots "$src" 2>/dev/null))
-    snapped=$(printf '%s\n' "${lines[@]}" | awk -F'\t' '$2 > 0' | grep -c .)
+    for line in "${lines[@]}"; do ds=${line%%$'\t'*}; rel=""; [[ $ds == "$src" ]] || rel=${ds#"$src"/}; DSET["$d|$rel"]=1; done
+    plain=0; for dir in "$MNT/$d"/*/; do dir=${dir%/}; [[ -d $dir && -z ${DSET["$d|${dir##*/}"]} ]] && { plain=1; break; }; done   # a share that is a plain folder keeps its files in the root dataset
     for line in "${lines[@]}"; do
       IFS=$'\t' read -r ds n kib <<< "$line"
       rel=""; name=$d; [[ $ds == "$src" ]] || { rel=${ds#"$src"/}; name=$d/$rel; }
-      DSET["$d|$rel"]=1
       (( n )) || continue
       SNAPDS["$d|$rel"]=$name
-      # a recursive snapshot also snapshots the root dataset, which holds no share data: warn about it only when nothing else has snapshots
-      [[ -z $rel ]] && (( snapped > 1 )) && continue
+      [[ -z $rel ]] && (( ! plain )) && continue   # a recursive snapshot takes the root dataset too, which then holds no share data
       log "WARNING: $name has $n ZFS snapshot(s), holding $(human "${kib:-0}") now. Files moved out of it keep using their space on $d until those snapshots are destroyed, so $d can still look full after the run and the next run would move more off it"
     done
   done
@@ -766,6 +765,7 @@ if $MOVE && (( plan_skipped + plan_left )); then   # D5: a Data Move never leave
   (( plan_left )) && summary+=", $plan_left left behind"
   summary+=" - see log"; st_set warn 1; lvl=warning
 fi
+(( done_count )) && summary+=$SNAP_NOTE   # a run started without a dry run shows it here (#13)
 if (( STOP_REQ )); then
   FINAL=stopped; st_set state stopped cur_idx 0 msg "Stopped by user: $summary"
   log "Stopped by user: $summary"; notify normal "Stopped: $summary"
