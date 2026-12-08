@@ -17,6 +17,24 @@
         icon="balance-scale" min="6.12.0" support="https://github.com/&author;/&repo;/issues">
 
 <CHANGES>
+###2026.12.08###
+**Fixed**
+- ZFS-formatted array disks now show their real size and usage. They used to
+  read as nearly empty, so a rebalance planned no moves off them (#12).
+- A share missing on a receiving ZFS disk is now created as a dataset, not a
+  plain folder (#14).
+- An item that is, or holds, its own dataset or mount point is left out of the
+  plan instead of stopping the run (#15).
+
+**Added**
+- A warning when ZFS snapshots will keep moved files using space, shown in the
+  log, the dry-run summary and at the end of a run (#13).
+
+**Known issue**
+- Compressed data moved from a ZFS disk to a non-ZFS disk can take more space
+  than planned, even past your minimum free space. If the disk fills, the run
+  stops and files not yet copied stay where they were (#16).
+
 ###2026.12.06###
 **Added**
 - Data Move tab beside Array Rebalance: tick whole disks, folders or files
